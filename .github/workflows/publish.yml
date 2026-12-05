@@ -1,0 +1,108 @@
+name: Publish wheel to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.11"
+
+      - name: Install build & verification tools
+        run: |
+          python -m pip install --upgrade pip build twine
+
+      - name: Build static dependencies (MNN 3.6.2 + libjpeg-turbo 3.1.0, minos 14.0)
+        run: |
+          ./third_party/build_deps.sh
+
+      - name: Verify static library minos <= 14.0
+        run: |
+          for a in "$PWD"/third_party/*/lib*.a; do
+            members=$(otool -l "$a" | grep -c '^.*(.*\.o):$')
+            all=$(otool -l "$a" | awk '/minos/{print $2}')
+            vals=$(echo "$all" | sort -u)
+            echo "$(basename "$a") -> $members objects, minos: $vals"
+            test -n "$vals"
+            test "$(echo "$all" | grep -c .)" -eq "$members"
+            python3 - $vals <<'PY'
+          import sys
+          ver = lambda s: tuple([int(x) for x in s.split(".")] + [0, 0, 0])[:3]
+          bad = [v for v in sys.argv[1:] if ver(v) > ver("14.0")]
+          assert not bad, f"objects built for macOS {bad} > 14.0"
+          PY
+          done
+
+      - name: Build libfastocr_ane.dylib
+        run: |
+          ./native/build_dylib.sh
+
+      - name: Build binary wheel (no sdist on PyPI)
+        run: |
+          python -m build --wheel
+
+      - name: Verify wheel metadata, symbols, notices, and twine check
+        run: |
+          twine check --strict dist/*.whl
+          python - <<'PY'
+          import glob, subprocess, tempfile, zipfile
+          whls = glob.glob("dist/*.whl")
+          assert len(whls) == 1, whls
+          whl = whls[0]
+          assert "macosx_14_0_arm64" in whl, whl
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(whl) as zf:
+                  zf.extractall(td)
+              wheel_meta = open(glob.glob(f"{td}/*.dist-info/WHEEL")[0]).read()
+              assert "Root-Is-Purelib: false" in wheel_meta, wheel_meta
+              assert "Tag: py3-none-macosx_14_0_arm64" in wheel_meta, wheel_meta
+              dylib = glob.glob(f"{td}/**/libfastocr_ane.dylib", recursive=True)[0]
+              out = subprocess.check_output(["nm", "-gU", dylib], text=True)
+              bad = [l for l in out.splitlines() if " _fastocr_" not in l]
+              assert not bad, f"Unexpected exported symbols: {bad[:5]}"
+              lic = glob.glob(f"{td}/*.dist-info/**/LICENSE*", recursive=True)
+              assert any(open(f).read().count("\n") >= 200 for f in lic), f"Full Apache-2.0 LICENSE missing: {lic}"
+              notices = glob.glob(f"{td}/**/THIRD_PARTY_NOTICES.md", recursive=True)
+              assert notices, "Missing THIRD_PARTY_NOTICES.md in wheel"
+              ntxt = open(notices[0]).read()
+              for req in ("silicon-ocr", "MNN", "libjpeg-turbo", "Independent JPEG Group",
+                          "Christian Rau", "FlatBuffers", "Android Open Source Project", "TensorFlow"):
+                  assert req in ntxt, f"Missing {req} in notices"
+          print("Release wheel verification PASS:", whl)
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: release-wheel
+          path: dist/*.whl
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/silicon-ocr
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-wheel
+          path: dist/
+
+      - name: Publish wheel to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist/
