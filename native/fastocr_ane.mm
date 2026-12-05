@@ -2135,50 +2135,17 @@ struct FastOcrEngine {
                         if (std::min(a.x1, b.x1) <= std::max(a.x0, b.x0) ||
                             std::min(a.y1, b.y1) <= std::max(a.y0, b.y0)) continue;
 
-                        // A box truncated by a cut of its own tile that lies mostly inside a box from
-                        // another tile is the cut-off copy of that box. Drop it before the same-line test:
-                        // a narrow sliver of a word is taller than wide, so its main axis looks vertical
-                        // and the angle gate below would otherwise keep it. Also drop a cut sliver whose
-                        // adjacent-tile parent strictly straddles that same tile cut on the same line band
-                        // and contains the sliver within half a line-height of DB unclip margin (a 2px
-                        // protruding glyph stroke unclips into blank margin, so raw area overlap can dip
-                        // below 50%).
+                        // A box truncated by a cut of its own tile that lies mostly (>= 70% of its area)
+                        // inside a box from another tile is the cut-off copy of that box. Drop it before
+                        // the same-line test: a narrow sliver of a word is taller than wide, so its main
+                        // axis looks vertical and the angle gate below would otherwise keep it.
                         {
                             const bool i_small = quad_area(cands[i].box) <= quad_area(cands[j].box);
                             TileBox& sm = i_small ? cands[i] : cands[j];
                             const TileBox& lg = i_small ? cands[j] : cands[i];
                             if (!sm.cut_x.empty() || !sm.cut_y.empty()) {
                                 const float sa = quad_area(sm.box);
-                                bool drop_sliver = (sa > 1e-5f && convex_overlap_area(sm.box, lg.box) >= 0.7f * sa);
-                                if (!drop_sliver) {
-                                    const float y_inter = std::min(sm.ab.y1, lg.ab.y1) - std::max(sm.ab.y0, lg.ab.y0);
-                                    const float min_h = std::min(sm.ab.h(), lg.ab.h());
-                                    if (min_h > 1e-5f && y_inter >= 0.5f * min_h) {
-                                        const float margin = 0.5f * lg.ab.h();
-                                        for (float e : sm.cut_x) {
-                                            if (lg.ab.x0 < e && lg.ab.x1 > e &&
-                                                sm.ab.x0 >= lg.ab.x0 - margin && sm.ab.x1 <= lg.ab.x1 + margin) {
-                                                drop_sliver = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!drop_sliver) {
-                                    const float x_inter = std::min(sm.ab.x1, lg.ab.x1) - std::max(sm.ab.x0, lg.ab.x0);
-                                    const float min_w = std::min(sm.ab.w(), lg.ab.w());
-                                    if (min_w > 1e-5f && x_inter >= 0.5f * min_w) {
-                                        const float margin = 0.5f * lg.ab.w();
-                                        for (float e : sm.cut_y) {
-                                            if (lg.ab.y0 < e && lg.ab.y1 > e &&
-                                                sm.ab.y0 >= lg.ab.y0 - margin && sm.ab.y1 <= lg.ab.y1 + margin) {
-                                                drop_sliver = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (drop_sliver) {
+                                if (sa > 1e-5f && convex_overlap_area(sm.box, lg.box) >= 0.7f * sa) {
                                     sm.alive = false;
                                     changed = true;
                                     if (i_small) break;

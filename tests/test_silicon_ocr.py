@@ -1011,8 +1011,9 @@ def test_tiling_stacked_digit_column_matches_untiled(cascade_ocr: RapidOCR):
 
 @REQUIRES_MODELS
 def test_tiling_does_not_chain_merge_neighbouring_words_or_columns(cascade_ocr: RapidOCR):
-    # Repeated words across the x overlap band (used to give "TotalTotal"). Pinned to Hiragino: with
-    # some fonts the detector itself joins these words or fires on the gaps, with or without tiling.
+    # Repeated words across the x overlap band (used to give "TotalTotal"). Pinned to Hiragino with
+    # 72 px spacing: with some fonts or tighter spacing (<=60 px on macOS 15 CPU CoreML), the detector
+    # itself joins these words or fires a weak false positive on the whitespace gap.
     hiragino = "/System/Library/Fonts/Hiragino Sans GB.ttc"
     font = ImageFont.truetype(hiragino, 26) if os.path.exists(hiragino) else _find_font(size=26)
     for off in range(0, 60, 12):
@@ -1021,7 +1022,7 @@ def test_tiling_does_not_chain_merge_neighbouring_words_or_columns(cascade_ocr: 
         x = 1060 + off
         for _ in range(4):
             d.text((x, 80), "Total", font=font, fill=(0, 0, 0))
-            x += int(font.getlength("Total")) + 60
+            x += int(font.getlength("Total")) + 72
         res_tiled = cascade_ocr(np.asarray(im)[:, :, ::-1].copy())
         tiled = _texts(res_tiled)
         ctrl = _texts(cascade_ocr(np.asarray(im.crop((700, 0, 1800, 200)))[:, :, ::-1].copy()))
