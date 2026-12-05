@@ -128,18 +128,20 @@ curl -X POST http://127.0.0.1:8123/ocr --data-binary @page.jpg
 
 ## 速度与精度（实测数据）
 
-以下所有 `silicon-ocr` 数值均**原样取自** [bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json)（基于 `v0.1.0` 录制，尚未针对后续懒加载、`accurate` 默认 `gpu` 与 `cascade` GPU 二阶段在 XFUND 上重录）。
+以下所有 `silicon-ocr` 数值均**原样取自** [bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json)（基于 `v0.2.0` 由 [bench/run_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/run_benchmark.py) 录制、[bench/plot_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/plot_benchmark.py) 绘图）。
 
-> **测试环境说明**：[bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json) 录于 **Apple M1（8 GB 内存）、macOS 26.6.2、插电状态**，当时桌面后台负载较高（`loadavg` 前：`10.52, 10.90, 10.49`；后：`8.06, 9.20, 9.83`）。在 8 GB 内存且 `loadavg > 2` 时，内存交换与 CoreML 调度会引入显著延迟波动（包含冷启动尖刺）。可在空闲状态（`loadavg < 2`）运行 `python bench/run_benchmark.py --xfund-dir <dir> --runs 5` 在本机复现。
+> **测试环境说明**：[bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json) 录于 **Apple M1（8 GB 内存）、macOS 26.6.2、插电状态**（`loadavg` 前：`2.13, 3.24, 3.76`；后：`2.24, 2.93, 3.57`）。可在自己机器上运行 `python bench/run_benchmark.py --xfund-dir <dir> --runs 5 && python bench/plot_benchmark.py` 复现。
 
 ### 冷启动（独立子进程，取自 `bench/results.json`）
 
-> 这两组 `v0.1.0` 记录未区分 `.mlmodelc` 缓存是否为空。`accurate` 的 45.57 s 很可能包含了首次编译模型与 8 GB 内存 swap 开销，不代表后续启动耗时。`bench/run_benchmark.py` 现已拆分为空缓存（`empty_cache`）与热缓存（`warm_cache`）两次测量。
+> 启用按桶懒加载后，初始化引擎（`引擎加载`）仅校验文件并载入 MNN 兜底模型；首次推理（`首次推理`）再按图片尺寸编译（`empty_cache`）或从 `~/Library/Caches/silicon-ocr/mlmodelc/` 读取（`warm_cache`）对应的 Core ML 桶。以下数据测于 4 行合成测试图（`lines=4`）：
 
-| 模式 | 引擎加载耗时 | 首次推理（896×528 截图） | 说明 |
-|---|---:|---:|---|
-| `cascade` | **1.96 s** (1,957 ms) | **264.3 ms** | `v0.1.0`，`loadavg=10.52` |
-| `accurate` | **45.57 s** (45,567 ms) | **465.4 ms** | `v0.1.0`（`rec_engine="both"`），`loadavg=10.52` 下受 8 GB swap 影响 |
+| 模式 | 缓存状态 | 引擎加载耗时 | 首次推理（4 行图） | 说明 |
+|---|---|---:|---:|---|
+| `cascade` | `empty_cache`（首次） | **30 ms** | **1,359.1 ms** | 含所用桶的一次性 Core ML 编译 |
+| `cascade` | `warm_cache`（后续） | **9 ms** | **162.3 ms** | 复用 `.mlmodelc` 缓存 |
+| `accurate` | `empty_cache`（首次） | **8 ms** | **1,264.6 ms** | `rec_engine="gpu"`，含一次性编译 |
+| `accurate` | `warm_cache`（后续） | **8 ms** | **244.8 ms** | `rec_engine="gpu"`，复用缓存 |
 
 ### 预热吞吐与精度（XFUND 50 页 A4 中文表格 + 20 页合成洁净中英图）
 
@@ -148,12 +150,12 @@ curl -X POST http://127.0.0.1:8123/ocr --data-binary @page.jpg
 | 1. ONNX Runtime CPU（原图 `small`）* | ~3,850 ms/页 | — | 0.26 页/秒 | 99.26% / — | — |
 | 2. MNN CPU（`det<=1600`, `small`）* | ~520 ms/页 | — | 1.9 页/秒 | 99.43% / — | — |
 | 3. MNN CPU Cascade（`det<=1280`）* | ~215 ms/页 | — | 4.7 页/秒 | 99.41% / — | — |
-| 4. `silicon-ocr` `accurate`（`both`） | **231.1 ms/页** (216.9–234.5) | **296.4 ms** | 4.3 页/秒 | **99.40%** / 97.69% | **100.00%** / 100.00% / 100.00% |
-| 5. `silicon-ocr` `cascade`（`gpu`） | **112.1 ms/页** (90.1–118.1) | **283.8 ms** | 8.9 页/秒 | **99.38%** / 97.61% | **99.84%** / 99.67% / 99.80% |
-| 6. `silicon-ocr` `tiny`（`gpu`） | **66.6 ms/页** (65.4–215.9) | **136.8 ms** | 15.0 页/秒 | **99.34%** / 97.48% | **99.80%** / 99.59% / 99.74% |
+| 4. `silicon-ocr` `accurate`（`gpu`） | **233.5 ms/页** (233.2–235.5) | **405.1 ms** | 4.3 页/秒 | **99.40%** / 97.69% | **100.00%** / 100.00% / 100.00% |
+| 5. `silicon-ocr` `cascade`（`gpu`） | **70.5 ms/页** (70.2–72.6) | **181.0 ms** | 14.2 页/秒 | **99.38%** / 97.62% | **100.00%** / 100.00% / 100.00% |
+| 6. `silicon-ocr` `tiny`（`gpu`） | **64.2 ms/页** (63.8–64.7) | **154.6 ms** | 15.6 页/秒 | **99.34%** / 97.48% | **100.00%** / 100.00% / 100.00% |
 
 *\*重要说明：*
-- *步骤 1–3 的耗时与留出集 25 页精度是在同机同数据集上用外部 CPU 评测脚本测得的历史基线，硬编码在 [bench/plot_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/plot_benchmark.py) 中，**无法从本仓库重新生成**。将步骤 5 直接对比步骤 1 会混入分辨率缩放（`det<=1280`）、省略方向/矫正模块和级联策略的影响；在同样 `det<=1280` + 级联下（步骤 3 → 步骤 5），本次 `loadavg=10.5` 记录比值约为 **1.9×**，但步骤 3 未记录当时系统负载与环境，该比值仅供参考。*
+- *步骤 1–3 的耗时与留出集 25 页精度是在同机同数据集上用外部 CPU 评测脚本测得的历史基线，硬编码在 [bench/plot_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/plot_benchmark.py) 中，**无法从本仓库重新生成**。将步骤 5 直接对比步骤 1 会混入分辨率缩放（`det<=1280`）、省略方向/矫正模块和级联策略的影响；在同样 `det<=1280` + 级联下（步骤 3 → 步骤 5），本次记录比值约为 **3.1×**，但步骤 3 未记录当时系统负载与环境，该比值仅供参考。*
 - *精度指标均在 `text_score=0.0` 下测得（默认 `text_score=0.5` 会额外丢弃低置信度行，未在 `bench/results.json` 中评测）；Char F1 为页级字符多重集 micro-F1，不评测框 IoU 或阅读顺序；cascade 阈值（0.5）曾在偶数页上调参（调参脚本不在本仓库），因此单独报告奇数留出集 25 页；20 页合成集为 Pillow 渲染洁净文本，不代表真实非表格扫描件。*
 
 ---

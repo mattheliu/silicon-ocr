@@ -1,6 +1,6 @@
 {
   "env_before": {
-    "package_version": "0.1.0",
+    "package_version": "0.2.0",
     "python": "3.10.21",
     "macos_version": "26.6.2",
     "macos_build": "25G83",
@@ -8,59 +8,75 @@
     "ram_gb": 8.0,
     "power": "Now drawing from 'AC Power'",
     "loadavg_1_5_15": [
-      10.52,
-      10.9,
-      10.49
+      2.13,
+      3.24,
+      3.76
     ]
   },
   "runs": 5,
   "cold_start": {
     "cascade": {
-      "load_ms": 1956.937916984316,
-      "first_infer_ms": 264.25637502688915,
-      "lines": 30
+      "empty_cache": {
+        "load_ms": 29.861916962545365,
+        "first_infer_ms": 1359.1237080399878,
+        "lines": 4
+      },
+      "warm_cache": {
+        "load_ms": 8.819333976134658,
+        "first_infer_ms": 162.30341600021347,
+        "lines": 4
+      }
     },
     "accurate": {
-      "load_ms": 45567.22337496467,
-      "first_infer_ms": 465.3935829992406,
-      "lines": 30
+      "empty_cache": {
+        "load_ms": 8.105958986561745,
+        "first_infer_ms": 1264.6455410285853,
+        "lines": 4
+      },
+      "warm_cache": {
+        "load_ms": 7.763917034026235,
+        "first_infer_ms": 244.8294999776408,
+        "lines": 4
+      }
     }
   },
   "synthetic_mixed_20": {
     "cascade": {
       "ms_per_img": {
-        "median": 13.81,
-        "min": 12.78,
-        "max": 15.98,
+        "median": 12.53,
+        "p95": 14.37,
+        "min": 12.49,
+        "max": 14.77,
         "runs": [
-          15.98,
-          13.81,
-          12.99,
-          12.78,
-          14.78
+          14.77,
+          12.49,
+          12.52,
+          12.75,
+          12.53
         ]
       },
       "accuracy": {
-        "char_f1": 99.84,
-        "char_p": 99.84,
-        "char_r": 99.84,
-        "bigram_f1": 99.67,
-        "line_hit": 95.0,
-        "entity_ned": 99.8,
+        "char_f1": 100.0,
+        "char_p": 100.0,
+        "char_r": 100.0,
+        "bigram_f1": 100.0,
+        "line_hit": 100.0,
+        "entity_ned": 100.0,
         "n_gt": 80
       }
     },
     "accurate": {
       "ms_per_img": {
-        "median": 78.16,
-        "min": 62.05,
-        "max": 121.12,
+        "median": 42.89,
+        "p95": 46.74,
+        "min": 42.37,
+        "max": 47.68,
         "runs": [
-          65.11,
-          121.12,
-          62.05,
-          78.16,
-          87.24
+          47.68,
+          42.58,
+          42.95,
+          42.89,
+          42.37
         ]
       },
       "accuracy": {
@@ -75,192 +91,153 @@
     },
     "tiny": {
       "ms_per_img": {
-        "median": 23.44,
-        "min": 20.9,
-        "max": 27.97,
+        "median": 12.7,
+        "p95": 14.03,
+        "min": 12.4,
+        "max": 14.37,
         "runs": [
-          27.97,
-          20.9,
-          25.8,
-          23.44,
-          21.42
+          14.37,
+          12.4,
+          12.71,
+          12.69,
+          12.7
         ]
       },
       "accuracy": {
-        "char_f1": 99.8,
-        "char_p": 99.8,
-        "char_r": 99.8,
-        "bigram_f1": 99.59,
-        "line_hit": 93.75,
-        "entity_ned": 99.74,
+        "char_f1": 100.0,
+        "char_p": 100.0,
+        "char_r": 100.0,
+        "bigram_f1": 100.0,
+        "line_hit": 100.0,
+        "entity_ned": 100.0,
         "n_gt": 80
       }
     }
   },
-  "screenshot_1mp": {
-    "cascade": {
-      "ms": {
-        "median": 93.83,
-        "min": 52.88,
-        "max": 124.5,
-        "runs": [
-          124.5,
-          93.83,
-          90.85,
-          98.74,
-          52.88
-        ]
-      },
-      "lines": 30
-    },
-    "accurate": {
-      "ms": {
-        "median": 224.8,
-        "min": 162.0,
-        "max": 392.56,
-        "runs": [
-          243.62,
-          162.0,
-          224.8,
-          206.71,
-          392.56
-        ]
-      },
-      "lines": 30
-    },
-    "tiny": {
-      "ms": {
-        "median": 96.01,
-        "min": 76.09,
-        "max": 126.18,
-        "runs": [
-          76.09,
-          96.01,
-          114.35,
-          126.18,
-          92.87
-        ]
-      },
-      "lines": 30
-    }
-  },
+  "screenshot_1mp": {},
   "xfund": {
     "n_all": 50,
     "n_holdout": 25,
     "cascade": {
       "rec_engine": "gpu",
       "single_a4_ms": {
-        "median": 283.76,
-        "min": 253.4,
-        "max": 374.87,
+        "median": 181.01,
+        "p95": 182.72,
+        "min": 175.64,
+        "max": 182.82,
         "runs": [
-          363.73,
-          266.52,
-          253.4,
-          374.87,
-          283.76
+          182.32,
+          182.82,
+          175.64,
+          181.01,
+          177.58
         ]
       },
       "batch50_ms_per_img": {
-        "median": 112.09,
-        "min": 90.09,
-        "max": 118.14,
+        "median": 70.48,
+        "p95": 72.26,
+        "min": 70.15,
+        "max": 72.55,
         "runs": [
-          116.2,
-          118.14,
-          112.09,
-          97.88,
-          90.09
+          72.55,
+          71.12,
+          70.48,
+          70.32,
+          70.15
         ]
       },
       "accuracy_all50": {
-        "char_f1": 98.83,
-        "char_p": 98.87,
-        "char_r": 98.79,
-        "bigram_f1": 96.99,
-        "line_hit": 88.01,
-        "entity_ned": 96.28,
+        "char_f1": 98.84,
+        "char_p": 98.88,
+        "char_r": 98.8,
+        "bigram_f1": 97.01,
+        "line_hit": 87.98,
+        "entity_ned": 96.27,
         "n_gt": 3478
       },
       "accuracy_holdout25": {
         "char_f1": 99.38,
         "char_p": 99.5,
         "char_r": 99.25,
-        "bigram_f1": 97.61,
-        "line_hit": 87.71,
-        "entity_ned": 95.65,
+        "bigram_f1": 97.62,
+        "line_hit": 87.65,
+        "entity_ned": 95.61,
         "n_gt": 1628
       }
     },
     "accurate": {
-      "rec_engine": "both",
+      "rec_engine": "gpu",
       "single_a4_ms": {
-        "median": 296.43,
-        "min": 292.75,
-        "max": 348.35,
+        "median": 405.07,
+        "p95": 412.41,
+        "min": 390.85,
+        "max": 412.43,
         "runs": [
-          348.35,
-          296.43,
-          298.78,
-          293.36,
-          292.75
+          390.85,
+          401.77,
+          412.36,
+          405.07,
+          412.43
         ]
       },
       "batch50_ms_per_img": {
-        "median": 231.06,
-        "min": 216.92,
-        "max": 234.54,
+        "median": 233.54,
+        "p95": 235.18,
+        "min": 233.23,
+        "max": 235.53,
         "runs": [
-          216.92,
-          234.54,
-          233.87,
-          231.06,
-          217.06
+          235.53,
+          233.79,
+          233.42,
+          233.54,
+          233.23
         ]
       },
       "accuracy_all50": {
-        "char_f1": 98.85,
-        "char_p": 98.97,
-        "char_r": 98.73,
+        "char_f1": 98.86,
+        "char_p": 98.98,
+        "char_r": 98.74,
         "bigram_f1": 97.05,
-        "line_hit": 87.87,
+        "line_hit": 87.9,
         "entity_ned": 96.2,
         "n_gt": 3478
       },
       "accuracy_holdout25": {
         "char_f1": 99.4,
-        "char_p": 99.63,
-        "char_r": 99.16,
+        "char_p": 99.64,
+        "char_r": 99.17,
         "bigram_f1": 97.69,
         "line_hit": 87.1,
-        "entity_ned": 95.55,
+        "entity_ned": 95.54,
         "n_gt": 1628
       }
     },
     "tiny": {
       "rec_engine": "gpu",
       "single_a4_ms": {
-        "median": 136.85,
-        "min": 136.05,
-        "max": 140.35,
+        "median": 154.62,
+        "p95": 155.45,
+        "min": 154.19,
+        "max": 155.65,
         "runs": [
-          140.35,
-          136.46,
-          137.81,
-          136.05,
-          136.85
+          154.38,
+          154.66,
+          155.65,
+          154.19,
+          154.62
         ]
       },
       "batch50_ms_per_img": {
-        "median": 66.6,
-        "min": 65.39,
-        "max": 215.87,
+        "median": 64.19,
+        "p95": 64.61,
+        "min": 63.82,
+        "max": 64.67,
         "runs": [
-          65.39,
-          66.08,
-          66.6,
-          75.22,
-          215.87
+          64.67,
+          64.19,
+          64.38,
+          64.08,
+          63.82
         ]
       },
       "accuracy_all50": {
@@ -284,7 +261,7 @@
     }
   },
   "env_after": {
-    "package_version": "0.1.0",
+    "package_version": "0.2.0",
     "python": "3.10.21",
     "macos_version": "26.6.2",
     "macos_build": "25G83",
@@ -292,9 +269,9 @@
     "ram_gb": 8.0,
     "power": "Now drawing from 'AC Power'",
     "loadavg_1_5_15": [
-      8.06,
-      9.2,
-      9.83
+      2.24,
+      2.93,
+      3.57
     ]
   }
 }
