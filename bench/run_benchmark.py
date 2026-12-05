@@ -195,9 +195,20 @@ def _make_synthetic_mixed_dataset() -> Tuple[List[np.ndarray], Dict[str, List[st
     return imgs, gt
 
 
+def _percentile(vals: List[float], pct: float) -> float:
+    s = sorted(vals)
+    if len(s) <= 1:
+        return s[0] if s else 0.0
+    k = (len(s) - 1) * (pct / 100.0)
+    lo = int(k)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
 def _summarize(vals: List[float]) -> Dict[str, float]:
     return {
         "median": round(statistics.median(vals), 2),
+        "p95": round(_percentile(vals, 95), 2),
         "min": round(min(vals), 2),
         "max": round(max(vals), 2),
         "runs": [round(v, 2) for v in vals],
@@ -292,7 +303,7 @@ def main() -> int:
     # 2. Warmed single-image & synthetic mixed dataset
     results["synthetic_mixed_20"] = {}
     results["screenshot_1mp"] = {}
-    for mode, rec_eng in (("cascade", "gpu"), ("accurate", "both"), ("tiny", "gpu")):
+    for mode, rec_eng in (("cascade", "gpu"), ("accurate", "gpu"), ("tiny", "gpu")):
         ocr = RapidOCR(model_dir=args.model_dir, mode=mode, rec_engine=rec_eng, text_score=0.0)
         try:
             # Warmup
@@ -328,7 +339,7 @@ def main() -> int:
     # 3. XFUND 50 A4 scans (all 50 + holdout 25 odd-indexed pages), isolated subprocess per mode
     if args.xfund_dir and Path(args.xfund_dir).is_dir():
         xfund_res: Dict[str, object] = {"n_all": 50, "n_holdout": 25}
-        for mode, rec_eng in (("cascade", "gpu"), ("accurate", "both"), ("tiny", "gpu")):
+        for mode, rec_eng in (("cascade", "gpu"), ("accurate", "gpu"), ("tiny", "gpu")):
             mres = _run_xfund_mode_isolated(mode, rec_eng, args.xfund_dir, args.model_dir, args.runs)
             xfund_res[mode] = mres
             s_med = mres["single_a4_ms"]["median"]

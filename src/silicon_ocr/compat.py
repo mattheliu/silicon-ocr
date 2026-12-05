@@ -177,7 +177,7 @@ class RapidOCR:
         _warn_ignored("RapidOCR.__init__", ignored_kwargs)
 
         if rec_engine is None:
-            rec_engine = "both" if mode == "accurate" else "gpu"
+            rec_engine = "gpu"
         self._engine = NativeEngine(
             model_dir=model_dir,
             mode=mode,
@@ -387,7 +387,7 @@ class PaddleOCR:
         _warn_ignored("PaddleOCR.__init__", ignored_kwargs)
 
         if rec_engine is None:
-            rec_engine = "both" if mode == "accurate" else "gpu"
+            rec_engine = "gpu"
         self._engine = NativeEngine(
             model_dir=model_dir,
             mode=mode,

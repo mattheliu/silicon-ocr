@@ -40,6 +40,8 @@
 #include <unistd.h>
 #include <vector>
 
+#include <arm_neon.h>
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 
@@ -476,7 +478,8 @@ static void sort_boxes_reading_order(std::vector<Box>& boxes) {
 
 // ------------------------------------------------------------------ 融合预处理（已验证对齐 Paddle，保持不变）
 static void det_preprocess_to_fp16(const ImageView& img, int rw, int rh, int pad_w, int pad_h,
-                                   __fp16* dst_base, size_t stride_c, size_t stride_h) {
+                                   __fp16* dst_base, size_t stride_c, size_t stride_h,
+                                   bool parallel = true) {
     static const float mean[3] = {0.485f, 0.456f, 0.406f};
     static const float stdv[3] = {0.229f, 0.224f, 0.225f};
     const float a0 = 1.0f / 255.0f / stdv[0], b0 = -mean[0] / stdv[0];
@@ -531,38 +534,53 @@ static void det_preprocess_to_fp16(const ImageView& img, int rw, int rh, int pad
         x1[x] = std::min(i + 1, img.w - 1) * 3;
         fx[x] = a;
     }
-    for (int y = 0; y < rh; y++) {
-        double f = (y + 0.5) * sy - 0.5;
-        int i = (int)std::floor(f);
-        float b = (float)(f - i);
-        if (i < 0) { i = 0; b = 0; }
-        if (i >= img.h - 1) { i = img.h - 1; b = 0; }
-        const uint8_t* r0 = img.row(i);
-        const uint8_t* r1 = img.row(std::min(i + 1, img.h - 1));
-        size_t row_off = (size_t)y * stride_h;
-        __fp16* d0 = c0 + row_off;
-        __fp16* d1 = c1 + row_off;
-        __fp16* d2 = c2 + row_off;
-        for (int x = 0; x < rw; x++) {
-            float a = fx[x];
-            int i0 = x0[x], i1 = x1[x];
-            float v0 = r0[i0 + c_map0] + (r0[i1 + c_map0] - r0[i0 + c_map0]) * a;
-            float w0 = r1[i0 + c_map0] + (r1[i1 + c_map0] - r1[i0 + c_map0]) * a;
-            d0[x] = (__fp16)((v0 + (w0 - v0) * b) * a0 + b0);
+    const int* x0_p = x0.data();
+    const int* x1_p = x1.data();
+    const float* fx_p = fx.data();
+    auto process_rows = [&](int y_begin, int y_end) {
+        for (int y = y_begin; y < y_end; y++) {
+            double f = (y + 0.5) * sy - 0.5;
+            int i = (int)std::floor(f);
+            float b = (float)(f - i);
+            if (i < 0) { i = 0; b = 0; }
+            if (i >= img.h - 1) { i = img.h - 1; b = 0; }
+            const uint8_t* r0 = img.row(i);
+            const uint8_t* r1 = img.row(std::min(i + 1, img.h - 1));
+            size_t row_off = (size_t)y * stride_h;
+            __fp16* d0 = c0 + row_off;
+            __fp16* d1 = c1 + row_off;
+            __fp16* d2 = c2 + row_off;
+            for (int x = 0; x < rw; x++) {
+                float a = fx_p[x];
+                int i0 = x0_p[x], i1 = x1_p[x];
+                float v0 = r0[i0 + c_map0] + (r0[i1 + c_map0] - r0[i0 + c_map0]) * a;
+                float w0 = r1[i0 + c_map0] + (r1[i1 + c_map0] - r1[i0 + c_map0]) * a;
+                d0[x] = (__fp16)((v0 + (w0 - v0) * b) * a0 + b0);
 
-            float v1 = r0[i0 + c_map1] + (r0[i1 + c_map1] - r0[i0 + c_map1]) * a;
-            float w1 = r1[i0 + c_map1] + (r1[i1 + c_map1] - r1[i0 + c_map1]) * a;
-            d1[x] = (__fp16)((v1 + (w1 - v1) * b) * a1 + b1);
+                float v1 = r0[i0 + c_map1] + (r0[i1 + c_map1] - r0[i0 + c_map1]) * a;
+                float w1 = r1[i0 + c_map1] + (r1[i1 + c_map1] - r1[i0 + c_map1]) * a;
+                d1[x] = (__fp16)((v1 + (w1 - v1) * b) * a1 + b1);
 
-            float v2 = r0[i0 + c_map2] + (r0[i1 + c_map2] - r0[i0 + c_map2]) * a;
-            float w2 = r1[i0 + c_map2] + (r1[i1 + c_map2] - r1[i0 + c_map2]) * a;
-            d2[x] = (__fp16)((v2 + (w2 - v2) * b) * a2 + b2);
+                float v2 = r0[i0 + c_map2] + (r0[i1 + c_map2] - r0[i0 + c_map2]) * a;
+                float w2 = r1[i0 + c_map2] + (r1[i1 + c_map2] - r1[i0 + c_map2]) * a;
+                d2[x] = (__fp16)((v2 + (w2 - v2) * b) * a2 + b2);
+            }
+            if (pad_w > rw) {
+                std::fill(d0 + rw, d0 + pad_w, pad_v0);
+                std::fill(d1 + rw, d1 + pad_w, pad_v1);
+                std::fill(d2 + rw, d2 + pad_w, pad_v2);
+            }
         }
-        if (pad_w > rw) {
-            std::fill(d0 + rw, d0 + pad_w, pad_v0);
-            std::fill(d1 + rw, d1 + pad_w, pad_v1);
-            std::fill(d2 + rw, d2 + pad_w, pad_v2);
-        }
+    };
+    if (parallel && rh >= 128) {
+        constexpr size_t kStrips = 4;
+        dispatch_apply(kStrips, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t s) {
+            int yb = (int)((size_t)rh * s / kStrips);
+            int ye = (int)((size_t)rh * (s + 1) / kStrips);
+            process_rows(yb, ye);
+        });
+    } else {
+        process_rows(0, rh);
     }
     for (int y = rh; y < pad_h; y++) {
         size_t row_off = (size_t)y * stride_h;
@@ -734,6 +752,19 @@ static NSString* get_mlmodelc_cache_root() {
     NSArray<NSString*>* paths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     NSString* base = paths.count > 0 ? paths[0] : NSTemporaryDirectory();
     return [[base stringByAppendingPathComponent:@"silicon-ocr"] stringByAppendingPathComponent:@"mlmodelc"];
+}
+
+static bool coreml_model_exists(const std::string& pkg_path) {
+    @autoreleasepool {
+        NSFileManager* fm = [NSFileManager defaultManager];
+        NSString* srcStr = [NSString stringWithUTF8String:pkg_path.c_str()];
+        if ([fm fileExistsAtPath:srcStr]) return true;
+        if ([srcStr hasSuffix:@".mlpackage"]) {
+            NSString* alt = [[srcStr substringToIndex:srcStr.length - 10] stringByAppendingString:@".mlmodelc"];
+            if ([fm fileExistsAtPath:alt]) return true;
+        }
+        return false;
+    }
 }
 
 static NSURL* ensure_compiled_coreml(const std::string& pkg_path, std::vector<std::string>& ephemeral_cleanup) {
@@ -993,24 +1024,26 @@ static void run_coreml_rec_batch(MLModel* model, MLMultiArray* in_arr,
     out_minps.assign(valid_n, 0.f);
     const size_t total_elems = (size_t)B * 3 * 48 * W;
     @autoreleasepool {
-        [in_arr getMutableBytesWithHandler:^(void* mutableBytes, NSInteger, NSArray<NSNumber*>* strides) {
-            const size_t s0 = (size_t)strides[0].longLongValue;
-            const size_t s1 = (size_t)strides[1].longLongValue;
-            const size_t s2 = (size_t)strides[2].longLongValue;
-            __fp16* dst_all = (__fp16*)mutableBytes;
-            if (s2 == (size_t)W && s1 == (size_t)48 * W && s0 == (size_t)3 * 48 * W) {
-                std::memcpy(dst_all, src_all, total_elems * sizeof(__fp16));
-            } else {
-                size_t one_src = (size_t)3 * 48 * W, plane_src = (size_t)48 * W;
-                for (int b = 0; b < B; b++)
-                    for (int c = 0; c < 3; c++) {
-                        const __fp16* sp = src_all + (size_t)b * one_src + (size_t)c * plane_src;
-                        __fp16* dp = dst_all + (size_t)b * s0 + (size_t)c * s1;
-                        if (s2 == (size_t)W) std::memcpy(dp, sp, plane_src * sizeof(__fp16));
-                        else for (int y = 0; y < 48; y++) std::memcpy(dp + (size_t)y * s2, sp + (size_t)y * W, (size_t)W * sizeof(__fp16));
-                    }
-            }
-        }];
+        if (src_all != nullptr) {
+            [in_arr getMutableBytesWithHandler:^(void* mutableBytes, NSInteger, NSArray<NSNumber*>* strides) {
+                const size_t s0 = (size_t)strides[0].longLongValue;
+                const size_t s1 = (size_t)strides[1].longLongValue;
+                const size_t s2 = (size_t)strides[2].longLongValue;
+                __fp16* dst_all = (__fp16*)mutableBytes;
+                if (s2 == (size_t)W && s1 == (size_t)48 * W && s0 == (size_t)3 * 48 * W) {
+                    std::memcpy(dst_all, src_all, total_elems * sizeof(__fp16));
+                } else {
+                    size_t one_src = (size_t)3 * 48 * W, plane_src = (size_t)48 * W;
+                    for (int b = 0; b < B; b++)
+                        for (int c = 0; c < 3; c++) {
+                            const __fp16* sp = src_all + (size_t)b * one_src + (size_t)c * plane_src;
+                            __fp16* dp = dst_all + (size_t)b * s0 + (size_t)c * s1;
+                            if (s2 == (size_t)W) std::memcpy(dp, sp, plane_src * sizeof(__fp16));
+                            else for (int y = 0; y < 48; y++) std::memcpy(dp + (size_t)y * s2, sp + (size_t)y * W, (size_t)W * sizeof(__fp16));
+                        }
+                }
+            }];
+        }
         NSError* err = nil;
         MLDictionaryFeatureProvider* fp = [[MLDictionaryFeatureProvider alloc]
             initWithDictionary:@{@"x": [MLFeatureValue featureValueWithMultiArray:in_arr]}
@@ -1239,12 +1272,23 @@ struct FastOcrEngine {
 
     // 引擎级互斥锁（P0-1：同一引擎实例同一时刻只处理一个单张或批量调用）
     std::mutex run_mu;
+    // 懒加载锁（保护按需编译/载入单个 CoreML 桶及 ephemeral_mlmodelc 记录）
+    std::mutex load_mu;
 
-    // 6 个静态 ANE 检测桶
+    // 6 个静态 ANE 检测桶（按需懒加载，失败时禁用该桶并自动降级到其他可用桶）
+    std::atomic<bool> det_present[kNumDetBuckets];
+    std::atomic<bool> det_ready[kNumDetBuckets];
     CoreMLStatic det_models[kNumDetBuckets];
     MLMultiArray* det_in[kNumDetBuckets] = {nullptr};
+    std::vector<uint8_t> det_seen;
 
-    // CoreML 识别模型（大桶用于跨图批量，小桶用于单张低延迟；ANE/GPU 均支持）
+    // CoreML 识别模型（大桶用于跨图批量，小桶用于单张低延迟；按需懒加载，失败时记忆并降级）
+    bool rec_big_present[3] = {false};
+    bool rec_small_present[3] = {false};
+    std::atomic<bool> rec_ane_big_ready[3], rec_gpu_big_ready[3];
+    std::atomic<bool> rec_ane_big_failed[3], rec_gpu_big_failed[3];
+    std::atomic<bool> rec_ane_small_ready[3], rec_gpu_small_ready[3];
+    std::atomic<bool> rec_ane_small_failed[3], rec_gpu_small_failed[3];
     CoreMLStatic rec_ane_big[3], rec_gpu_big[3];
     CoreMLStatic rec_ane_small[3], rec_gpu_small[3];
     bool coreml_rec_ready = false;
@@ -1252,6 +1296,192 @@ struct FastOcrEngine {
     MLMultiArray* single_ane_small_in[3] = {nullptr};
     MLMultiArray* single_gpu_big_in[3] = {nullptr};
     MLMultiArray* single_gpu_small_in[3] = {nullptr};
+
+    // Cascade 二阶段 CoreML GPU small_rec 桶（srec_4x320/4x640/2x1280，按需懒加载；缺失/失败时回退 CPU MNN）
+    bool srec_s2_present[3] = {false};
+    bool has_srec_s2 = false;
+    std::atomic<bool> srec_s2_ready[3];
+    std::atomic<bool> srec_s2_failed[3];
+    CoreMLStatic srec_s2_gpu[3];
+    MLMultiArray* srec_s2_in[3] = {nullptr};
+
+    FastOcrEngine() {
+        for (int k = 0; k < kNumDetBuckets; k++) {
+            det_present[k].store(false, std::memory_order_relaxed);
+            det_ready[k].store(false, std::memory_order_relaxed);
+        }
+        for (int b = 0; b < 3; b++) {
+            rec_ane_big_ready[b].store(false, std::memory_order_relaxed);
+            rec_gpu_big_ready[b].store(false, std::memory_order_relaxed);
+            rec_ane_big_failed[b].store(false, std::memory_order_relaxed);
+            rec_gpu_big_failed[b].store(false, std::memory_order_relaxed);
+            rec_ane_small_ready[b].store(false, std::memory_order_relaxed);
+            rec_gpu_small_ready[b].store(false, std::memory_order_relaxed);
+            rec_ane_small_failed[b].store(false, std::memory_order_relaxed);
+            rec_gpu_small_failed[b].store(false, std::memory_order_relaxed);
+            srec_s2_ready[b].store(false, std::memory_order_relaxed);
+            srec_s2_failed[b].store(false, std::memory_order_relaxed);
+        }
+    }
+
+    bool ensure_srec_s2_loaded(int b) {
+        if (srec_s2_failed[b].load(std::memory_order_acquire)) return false;
+        if (srec_s2_ready[b].load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> lk(load_mu);
+        if (srec_s2_failed[b].load(std::memory_order_relaxed)) return false;
+        if (srec_s2_ready[b].load(std::memory_order_relaxed)) return true;
+        const RecBucketSpec& spec = kSRecSmall[b];
+        @autoreleasepool {
+            NSURL* u = ensure_compiled_coreml(coreml_dir + "/" + spec.fname, ephemeral_mlmodelc);
+            if (!u || !srec_s2_gpu[b].load(u, MLComputeUnitsCPUAndGPU)) {
+                srec_s2_failed[b].store(true, std::memory_order_release);
+                return false;
+            }
+            NSError* err = nil;
+            srec_s2_in[b] = [[MLMultiArray alloc]
+                initWithShape:@[@(spec.b), @3, @48, @(spec.w)]
+                     dataType:MLMultiArrayDataTypeFloat16
+                        error:&err];
+            if (!srec_s2_in[b] || err) {
+                srec_s2_failed[b].store(true, std::memory_order_release);
+                return false;
+            }
+        }
+        srec_s2_ready[b].store(true, std::memory_order_release);
+        return true;
+    }
+
+    struct S2Item {
+        const ImageView* img;
+        Box box;
+        int rw;
+        Line* target;
+    };
+
+    // Runs CoreML GPU stage-2 batch; returns false without touching MNN if the CoreML bucket cannot load,
+    // so callers can route fallback safely (direct MNN in single-image after join, or cpu_q in batch).
+    bool run_srec_s2_gpu_batch(int b, const S2Item* items, int take) {
+        const int B = kSRecSmall[b].b;
+        const int W = kSRecSmall[b].w;
+        const size_t one_sz = (size_t)3 * rec_h * W;
+        if (!ensure_srec_s2_loaded(b)) {
+            return false;
+        }
+        MLMultiArray* arr = srec_s2_in[b];
+        @autoreleasepool {
+            [arr getMutableBytesWithHandler:^(void* mutableBytes, NSInteger, NSArray<NSNumber*>* strides) {
+                const size_t s0 = (size_t)strides[0].longLongValue;
+                const size_t s1 = (size_t)strides[1].longLongValue;
+                const size_t s2 = (size_t)strides[2].longLongValue;
+                __fp16* dst_all = (__fp16*)mutableBytes;
+                if (s2 == (size_t)W && s1 == (size_t)48 * W && s0 == one_sz) {
+                    for (int s = 0; s < take; s++) {
+                        fused_crop_resize_norm<__fp16>(*items[s].img, items[s].box, rec_h, items[s].rw, W,
+                                                       dst_all + (size_t)s * one_sz);
+                    }
+                    if (take < B) {
+                        std::memset(dst_all + (size_t)take * one_sz, 0,
+                                    (size_t)(B - take) * one_sz * sizeof(__fp16));
+                    }
+                } else {
+                    std::vector<__fp16> tmp((size_t)B * one_sz, (__fp16)0.0f);
+                    for (int s = 0; s < take; s++) {
+                        fused_crop_resize_norm<__fp16>(*items[s].img, items[s].box, rec_h, items[s].rw, W,
+                                                       tmp.data() + (size_t)s * one_sz);
+                    }
+                    size_t plane_src = (size_t)48 * W;
+                    for (int b_i = 0; b_i < B; b_i++)
+                        for (int c = 0; c < 3; c++) {
+                            const __fp16* sp = tmp.data() + (size_t)b_i * one_sz + (size_t)c * plane_src;
+                            __fp16* dp = dst_all + (size_t)b_i * s0 + (size_t)c * s1;
+                            if (s2 == (size_t)W) std::memcpy(dp, sp, plane_src * sizeof(__fp16));
+                            else for (int y = 0; y < 48; y++) std::memcpy(dp + (size_t)y * s2, sp + (size_t)y * W, (size_t)W * sizeof(__fp16));
+                        }
+                }
+            }];
+        }
+        std::vector<std::string> txts;
+        std::vector<float> scs, minps;
+        run_coreml_rec_batch(srec_s2_gpu[b].model, arr, nullptr, B, W, take, chars2, txts, scs, minps);
+        for (int s = 0; s < take; s++) {
+            items[s].target->text = std::move(txts[s]);
+            items[s].target->score = scs[s];
+        }
+        return true;
+    }
+
+    bool ensure_det_loaded(int k) {
+        if (det_ready[k].load(std::memory_order_acquire)) return true;
+        if (!det_present[k].load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(load_mu);
+        if (det_ready[k].load(std::memory_order_relaxed)) return true;
+        if (!det_present[k].load(std::memory_order_relaxed)) return false;
+        @autoreleasepool {
+            NSURL* u = ensure_compiled_coreml(coreml_dir + "/" + kDetBuckets[k].fname, ephemeral_mlmodelc);
+            if (!u || !det_models[k].load(u, MLComputeUnitsCPUAndNeuralEngine)) {
+                det_present[k].store(false, std::memory_order_release);
+                return false;
+            }
+            NSError* err = nil;
+            det_in[k] = [[MLMultiArray alloc]
+                initWithShape:@[@1, @3, @(kDetBuckets[k].h), @(kDetBuckets[k].w)]
+                     dataType:MLMultiArrayDataTypeFloat16
+                        error:&err];
+            if (!det_in[k] || err) {
+                det_present[k].store(false, std::memory_order_release);
+                return false;
+            }
+        }
+        det_ready[k].store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool ensure_rec_loaded(int lane, bool is_small, int b, bool need_single_in) {
+        std::atomic<bool>& flag = is_small
+            ? (lane == 0 ? rec_ane_small_ready[b] : rec_gpu_small_ready[b])
+            : (lane == 0 ? rec_ane_big_ready[b]   : rec_gpu_big_ready[b]);
+        std::atomic<bool>& failed = is_small
+            ? (lane == 0 ? rec_ane_small_failed[b] : rec_gpu_small_failed[b])
+            : (lane == 0 ? rec_ane_big_failed[b]   : rec_gpu_big_failed[b]);
+        MLMultiArray* __strong& single_arr = is_small
+            ? (lane == 0 ? single_ane_small_in[b] : single_gpu_small_in[b])
+            : (lane == 0 ? single_ane_big_in[b]   : single_gpu_big_in[b]);
+        if (failed.load(std::memory_order_acquire)) return false;
+        if (flag.load(std::memory_order_acquire) && (!need_single_in || single_arr != nil)) return true;
+
+        std::lock_guard<std::mutex> lk(load_mu);
+        if (failed.load(std::memory_order_relaxed)) return false;
+        CoreMLStatic& slot = is_small
+            ? (lane == 0 ? rec_ane_small[b] : rec_gpu_small[b])
+            : (lane == 0 ? rec_ane_big[b]   : rec_gpu_big[b]);
+        const RecBucketSpec& spec = is_small
+            ? ((mode == FASTOCR_MODE_ACCURATE) ? kSRecSmall[b] : kRecSmall[b])
+            : ((mode == FASTOCR_MODE_ACCURATE) ? kSRecBig[b]   : kRecBig[b]);
+        MLComputeUnits cu = (lane == 0) ? MLComputeUnitsCPUAndNeuralEngine : MLComputeUnitsCPUAndGPU;
+
+        @autoreleasepool {
+            if (!slot.loaded) {
+                NSURL* u = ensure_compiled_coreml(coreml_dir + "/" + spec.fname, ephemeral_mlmodelc);
+                if (!u || !slot.load(u, cu)) {
+                    failed.store(true, std::memory_order_release);
+                    return false;
+                }
+            }
+            if (need_single_in && !single_arr) {
+                NSError* err = nil;
+                single_arr = [[MLMultiArray alloc]
+                    initWithShape:@[@(spec.b), @3, @48, @(spec.w)]
+                         dataType:MLMultiArrayDataTypeFloat16
+                            error:&err];
+                if (!single_arr || err) {
+                    failed.store(true, std::memory_order_release);
+                    return false;
+                }
+            }
+        }
+        flag.store(true, std::memory_order_release);
+        return true;
+    }
 
     // 单张与批量统一的车道分配规则（lane 0 = ANE, lane 1 = GPU）
     int line_lane(int line_idx) const {
@@ -1280,7 +1510,7 @@ struct FastOcrEngine {
         rw = std::max((int)std::nearbyint(w * ratio / 32.0) * 32, 32);
         int best_k = -1, best_area = 1 << 30;
         for (int k = 0; k < kNumDetBuckets; k++) {
-            if (!det_models[k].loaded) continue;
+            if (!det_present[k].load(std::memory_order_acquire)) continue;
             if (kDetBuckets[k].h >= rh && kDetBuckets[k].w >= rw) {
                 int area = kDetBuckets[k].h * kDetBuckets[k].w;
                 if (area < best_area) { best_area = area; best_k = k; }
@@ -1288,7 +1518,7 @@ struct FastOcrEngine {
         }
         if (best_k < 0) {
             for (int k = kNumDetBuckets - 1; k >= 0; k--) {
-                if (det_models[k].loaded) { best_k = k; break; }
+                if (det_present[k].load(std::memory_order_acquire)) { best_k = k; break; }
             }
             if (best_k < 0) throw std::runtime_error("No detection bucket loaded");
             rh = std::min(rh, kDetBuckets[best_k].h);
@@ -1301,6 +1531,13 @@ struct FastOcrEngine {
         return pick_det_bucket_with_limit(w, h, std::min(det_limit, 1280), rh, rw);
     }
 
+    int pick_and_load_det_bucket_with_limit(int w, int h, int limit, int& rh, int& rw) {
+        for (;;) {
+            int k = pick_det_bucket_with_limit(w, h, limit, rh, rw);
+            if (ensure_det_loaded(k)) return k;
+        }
+    }
+
     bool needs_tiling(int w, int h) const {
         int mx = std::max(w, h), mn = std::max(1, std::min(w, h));
         double aspect = (double)mx / (double)mn;
@@ -1309,7 +1546,20 @@ struct FastOcrEngine {
         return false;
     }
 
-    std::vector<Box> run_det_from_pre(int w, int h, int rh, int rw, int k, const std::vector<__fp16>& fp16_buf) {
+    std::vector<Box> run_det_direct(const ImageView& img, int rh, int rw, int k) {
+        int pad_h = kDetBuckets[k].h, pad_w = kDetBuckets[k].w;
+        [det_in[k] getMutableBytesWithHandler:^(void* mutableBytes, NSInteger, NSArray<NSNumber*>* strides) {
+            size_t sc = (size_t)strides[1].longLongValue;
+            size_t sh = (size_t)strides[2].longLongValue;
+            det_preprocess_to_fp16(img, rw, rh, pad_w, pad_h, (__fp16*)mutableBytes, sc, sh);
+        }];
+        return run_det_on_loaded_input(img.w, img.h, rh, rw, k);
+    }
+
+    std::vector<Box> run_det_from_pre(const ImageView& img, int rh, int rw, int k, const std::vector<__fp16>& fp16_buf) {
+        if (!ensure_det_loaded(k)) {
+            return detect_image(img);
+        }
         int pad_h = kDetBuckets[k].h, pad_w = kDetBuckets[k].w;
         const __fp16* src_p = fp16_buf.data();
         const size_t plane_src = (size_t)pad_h * pad_w;
@@ -1328,8 +1578,11 @@ struct FastOcrEngine {
                 }
             }
         }];
+        return run_det_on_loaded_input(img.w, img.h, rh, rw, k);
+    }
 
-        std::vector<float> pred((size_t)rh * rw);
+    std::vector<Box> run_det_on_loaded_input(int w, int h, int rh, int rw, int k) {
+        std::vector<Box> boxes;
         @autoreleasepool {
             NSError* err = nil;
             MLDictionaryFeatureProvider* fp = [[MLDictionaryFeatureProvider alloc]
@@ -1349,111 +1602,220 @@ struct FastOcrEngine {
             MLMultiArrayDataType dt = oa.dataType;
             size_t stride_h = (size_t)oa.strides[2].longLongValue;
             size_t stride_w = (size_t)oa.strides[3].longLongValue;
-            float* pred_ptr = pred.data();
+
+            // Zero-copy DB post-processing directly over CoreML output buffer with NEON 8-wide FP16 scan.
+            auto run_db = [&](auto get_val, auto skip_8_bg) {
+                const size_t plane = (size_t)rh * rw;
+                det_seen.assign(plane, 0);
+                uint8_t* seen = det_seen.data();
+                std::vector<int> stack, rmin, rmax;
+                const double ws = (double)w / rw, hs = (double)h / rh;
+                for (int y0 = 0; y0 < rh; y0++) {
+                    const size_t row_i0 = (size_t)y0 * rw;
+                    int x0 = 0;
+                    for (; x0 + 8 <= rw; ) {
+                        if (skip_8_bg(y0, x0)) { x0 += 8; continue; }
+                        int x_end = x0 + 8;
+                        for (; x0 < x_end; x0++) {
+                            size_t i0 = row_i0 + x0;
+                            if (seen[i0] || get_val(y0, x0) <= det_thresh) continue;
+                            int ymin = y0;
+                            stack.clear(); stack.push_back((int)i0); seen[i0] = 1;
+                            rmin.assign(1, x0); rmax.assign(1, x0);
+                            while (!stack.empty()) {
+                                int i = stack.back(); stack.pop_back();
+                                int y = i / rw, xx = i % rw;
+                                if ((int)rmin.size() <= y - ymin) { rmin.resize(y - ymin + 1, 1 << 30); rmax.resize(y - ymin + 1, -1); }
+                                rmin[y - ymin] = std::min(rmin[y - ymin], xx);
+                                rmax[y - ymin] = std::max(rmax[y - ymin], xx);
+                                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                                    int ny = y + dy, nx = xx + dx;
+                                    if (ny < ymin || ny >= rh || nx < 0 || nx >= rw) continue;
+                                    size_t j = (size_t)ny * rw + nx;
+                                    if (!seen[j] && get_val(ny, nx) > det_thresh) { seen[j] = 1; stack.push_back((int)j); }
+                                }
+                            }
+                            std::vector<Pt> pts;
+                            pts.reserve(rmin.size() * 2);
+                            for (size_t idx = 0; idx < rmin.size(); idx++) if (rmax[idx] >= 0) {
+                                pts.push_back({(float)rmin[idx], (float)(ymin + (int)idx)});
+                                pts.push_back({(float)rmax[idx], (float)(ymin + (int)idx)});
+                            }
+                            Pt b[4]; float bw, bh;
+                            if (!min_area_rect(pts, b, bw, bh)) continue;
+                            if (std::min(bw, bh) < 3) continue;
+                            order_box(b);
+                            float fx0 = 1e9f, fx1 = -1e9f, fy0 = 1e9f, fy1 = -1e9f;
+                            for (auto& q : b) { fx0 = std::min(fx0, q.x); fx1 = std::max(fx1, q.x); fy0 = std::min(fy0, q.y); fy1 = std::max(fy1, q.y); }
+                            int xa = std::max(0, std::min((int)std::floor(fx0), rw - 1)), xb = std::max(0, std::min((int)std::ceil(fx1), rw - 1));
+                            int ya = std::max(0, std::min((int)std::floor(fy0), rh - 1)), yb = std::max(0, std::min((int)std::ceil(fy1), rh - 1));
+                            Pt q[4];
+                            for (int m = 0; m < 4; m++) q[m] = {std::floor(b[m].x - xa) + xa, std::floor(b[m].y - ya) + ya};
+                            double edx[4], edy[4];
+                            for (int m = 0; m < 4; m++) {
+                                edx[m] = (double)q[(m + 1) & 3].x - q[m].x;
+                                edy[m] = (double)q[(m + 1) & 3].y - q[m].y;
+                            }
+                            double sum = 0; long cnt = 0;
+                            for (int y = ya; y <= yb; y++) {
+                                double cr0 = edx[0] * (y - q[0].y) - edy[0] * (xa - q[0].x);
+                                double cr1 = edx[1] * (y - q[1].y) - edy[1] * (xa - q[1].x);
+                                double cr2 = edx[2] * (y - q[2].y) - edy[2] * (xa - q[2].x);
+                                double cr3 = edx[3] * (y - q[3].y) - edy[3] * (xa - q[3].x);
+                                for (int xx = xa; xx <= xb; xx++) {
+                                    if ((cr0 >= 0 && cr1 >= 0 && cr2 >= 0 && cr3 >= 0) ||
+                                        (cr0 <= 0 && cr1 <= 0 && cr2 <= 0 && cr3 <= 0)) {
+                                        sum += get_val(y, xx);
+                                        cnt++;
+                                    }
+                                    cr0 -= edy[0]; cr1 -= edy[1]; cr2 -= edy[2]; cr3 -= edy[3];
+                                }
+                            }
+                            if (cnt == 0 || sum / cnt < box_thresh) continue;
+                            float wlen = dist(b[0], b[1]), hlen = dist(b[0], b[3]);
+                            if (wlen < 1e-6f || hlen < 1e-6f) continue;
+                            float d = wlen * hlen * unclip / (2 * (wlen + hlen));
+                            if (std::min(wlen, hlen) + 2 * d < 5) continue;
+                            Pt u = {(b[1].x - b[0].x) / wlen, (b[1].y - b[0].y) / wlen}, v = {(b[3].x - b[0].x) / hlen, (b[3].y - b[0].y) / hlen};
+                            Pt e[4] = {{b[0].x - d * u.x - d * v.x, b[0].y - d * u.y - d * v.y},
+                                       {b[1].x + d * u.x - d * v.x, b[1].y + d * u.y - d * v.y},
+                                       {b[2].x + d * u.x + d * v.x, b[2].y + d * u.y + d * v.y},
+                                       {b[3].x - d * u.x + d * v.x, b[3].y - d * u.y + d * v.y}};
+                            order_box(e);
+                            Box bx;
+                            for (int m = 0; m < 4; m++) {
+                                bx.p[m].x = (float)std::max(0.0, std::min(std::nearbyint(e[m].x * ws), (double)w));
+                                bx.p[m].y = (float)std::max(0.0, std::min(std::nearbyint(e[m].y * hs), (double)h));
+                            }
+                            boxes.push_back(bx);
+                        }
+                    }
+                    for (; x0 < rw; x0++) {
+                        size_t i0 = row_i0 + x0;
+                        if (seen[i0] || get_val(y0, x0) <= det_thresh) continue;
+                        int ymin = y0;
+                        stack.clear(); stack.push_back((int)i0); seen[i0] = 1;
+                        rmin.assign(1, x0); rmax.assign(1, x0);
+                        while (!stack.empty()) {
+                            int i = stack.back(); stack.pop_back();
+                            int y = i / rw, xx = i % rw;
+                            if ((int)rmin.size() <= y - ymin) { rmin.resize(y - ymin + 1, 1 << 30); rmax.resize(y - ymin + 1, -1); }
+                            rmin[y - ymin] = std::min(rmin[y - ymin], xx);
+                            rmax[y - ymin] = std::max(rmax[y - ymin], xx);
+                            for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+                                int ny = y + dy, nx = xx + dx;
+                                if (ny < ymin || ny >= rh || nx < 0 || nx >= rw) continue;
+                                size_t j = (size_t)ny * rw + nx;
+                                if (!seen[j] && get_val(ny, nx) > det_thresh) { seen[j] = 1; stack.push_back((int)j); }
+                            }
+                        }
+                        std::vector<Pt> pts;
+                        pts.reserve(rmin.size() * 2);
+                        for (size_t idx = 0; idx < rmin.size(); idx++) if (rmax[idx] >= 0) {
+                            pts.push_back({(float)rmin[idx], (float)(ymin + (int)idx)});
+                            pts.push_back({(float)rmax[idx], (float)(ymin + (int)idx)});
+                        }
+                        Pt b[4]; float bw, bh;
+                        if (!min_area_rect(pts, b, bw, bh)) continue;
+                        if (std::min(bw, bh) < 3) continue;
+                        order_box(b);
+                        float fx0 = 1e9f, fx1 = -1e9f, fy0 = 1e9f, fy1 = -1e9f;
+                        for (auto& q : b) { fx0 = std::min(fx0, q.x); fx1 = std::max(fx1, q.x); fy0 = std::min(fy0, q.y); fy1 = std::max(fy1, q.y); }
+                        int xa = std::max(0, std::min((int)std::floor(fx0), rw - 1)), xb = std::max(0, std::min((int)std::ceil(fx1), rw - 1));
+                        int ya = std::max(0, std::min((int)std::floor(fy0), rh - 1)), yb = std::max(0, std::min((int)std::ceil(fy1), rh - 1));
+                        Pt q[4];
+                        for (int m = 0; m < 4; m++) q[m] = {std::floor(b[m].x - xa) + xa, std::floor(b[m].y - ya) + ya};
+                        double edx[4], edy[4];
+                        for (int m = 0; m < 4; m++) {
+                            edx[m] = (double)q[(m + 1) & 3].x - q[m].x;
+                            edy[m] = (double)q[(m + 1) & 3].y - q[m].y;
+                        }
+                        double sum = 0; long cnt = 0;
+                        for (int y = ya; y <= yb; y++) {
+                            double cr0 = edx[0] * (y - q[0].y) - edy[0] * (xa - q[0].x);
+                            double cr1 = edx[1] * (y - q[1].y) - edy[1] * (xa - q[1].x);
+                            double cr2 = edx[2] * (y - q[2].y) - edy[2] * (xa - q[2].x);
+                            double cr3 = edx[3] * (y - q[3].y) - edy[3] * (xa - q[3].x);
+                            for (int xx = xa; xx <= xb; xx++) {
+                                if ((cr0 >= 0 && cr1 >= 0 && cr2 >= 0 && cr3 >= 0) ||
+                                    (cr0 <= 0 && cr1 <= 0 && cr2 <= 0 && cr3 <= 0)) {
+                                    sum += get_val(y, xx);
+                                    cnt++;
+                                }
+                                cr0 -= edy[0]; cr1 -= edy[1]; cr2 -= edy[2]; cr3 -= edy[3];
+                            }
+                        }
+                        if (cnt == 0 || sum / cnt < box_thresh) continue;
+                        float wlen = dist(b[0], b[1]), hlen = dist(b[0], b[3]);
+                        if (wlen < 1e-6f || hlen < 1e-6f) continue;
+                        float d = wlen * hlen * unclip / (2 * (wlen + hlen));
+                        if (std::min(wlen, hlen) + 2 * d < 5) continue;
+                        Pt u = {(b[1].x - b[0].x) / wlen, (b[1].y - b[0].y) / wlen}, v = {(b[3].x - b[0].x) / hlen, (b[3].y - b[0].y) / hlen};
+                        Pt e[4] = {{b[0].x - d * u.x - d * v.x, b[0].y - d * u.y - d * v.y},
+                                   {b[1].x + d * u.x - d * v.x, b[1].y + d * u.y - d * v.y},
+                                   {b[2].x + d * u.x + d * v.x, b[2].y + d * u.y + d * v.y},
+                                   {b[3].x - d * u.x + d * v.x, b[3].y - d * u.y + d * v.y}};
+                        order_box(e);
+                        Box bx;
+                        for (int m = 0; m < 4; m++) {
+                            bx.p[m].x = (float)std::max(0.0, std::min(std::nearbyint(e[m].x * ws), (double)w));
+                            bx.p[m].y = (float)std::max(0.0, std::min(std::nearbyint(e[m].y * hs), (double)h));
+                        }
+                        boxes.push_back(bx);
+                    }
+                }
+            };
+
             [oa getBytesWithHandler:^(const void* bytes, NSInteger) {
                 if (dt == MLMultiArrayDataTypeFloat16) {
                     const __fp16* op = (const __fp16*)bytes;
-                    for (int y = 0; y < rh; y++) {
-                        const __fp16* srow = op + (size_t)y * stride_h;
-                        float* drow = pred_ptr + (size_t)y * rw;
-                        if (stride_w == 1) for (int x = 0; x < rw; x++) drow[x] = (float)srow[x];
-                        else for (int x = 0; x < rw; x++) drow[x] = (float)srow[(size_t)x * stride_w];
+                    if (stride_w == 1) {
+                        const float16x8_t vth = vdupq_n_f16((__fp16)(det_thresh - 1e-3f));
+                        run_db(
+                            [&](int y, int x) -> float { return (float)op[(size_t)y * stride_h + x]; },
+                            [&](int y, int x) -> bool {
+                                float16x8_t v = vld1q_f16((const __fp16*)(op + (size_t)y * stride_h + x));
+                                return vmaxvq_u16(vcgtq_f16(v, vth)) == 0;
+                            }
+                        );
+                    } else {
+                        run_db(
+                            [&](int y, int x) -> float { return (float)op[(size_t)y * stride_h + (size_t)x * stride_w]; },
+                            [&](int, int) -> bool { return false; }
+                        );
                     }
                 } else {
                     const float* op = (const float*)bytes;
-                    for (int y = 0; y < rh; y++) {
-                        const float* srow = op + (size_t)y * stride_h;
-                        float* drow = pred_ptr + (size_t)y * rw;
-                        if (stride_w == 1) std::memcpy(drow, srow, (size_t)rw * sizeof(float));
-                        else for (int x = 0; x < rw; x++) drow[x] = srow[(size_t)x * stride_w];
+                    if (stride_w == 1) {
+                        const float32x4_t vth = vdupq_n_f32(det_thresh);
+                        run_db(
+                            [&](int y, int x) -> float { return op[(size_t)y * stride_h + x]; },
+                            [&](int y, int x) -> bool {
+                                const float* p = op + (size_t)y * stride_h + x;
+                                uint32x4_t m0 = vcgtq_f32(vld1q_f32(p), vth);
+                                uint32x4_t m1 = vcgtq_f32(vld1q_f32(p + 4), vth);
+                                return vmaxvq_u32(vorrq_u32(m0, m1)) == 0;
+                            }
+                        );
+                    } else {
+                        run_db(
+                            [&](int y, int x) -> float { return op[(size_t)y * stride_h + (size_t)x * stride_w]; },
+                            [&](int, int) -> bool { return false; }
+                        );
                     }
                 }
             }];
-        }
-
-        // DB 后处理（已验证，保持不变）
-        size_t plane = (size_t)rh * rw;
-        std::vector<uint8_t> seen(plane, 0);
-        std::vector<int> stack, rmin, rmax;
-        std::vector<Box> boxes;
-        double ws = (double)w / rw, hs = (double)h / rh;
-        for (int y0 = 0; y0 < rh; y0++) for (int x0 = 0; x0 < rw; x0++) {
-            size_t i0 = (size_t)y0 * rw + x0;
-            if (seen[i0] || pred[i0] <= det_thresh) continue;
-            int ymin = y0;
-            stack.clear(); stack.push_back((int)i0); seen[i0] = 1;
-            rmin.assign(1, x0); rmax.assign(1, x0);
-            while (!stack.empty()) {
-                int i = stack.back(); stack.pop_back();
-                int y = i / rw, xx = i % rw;
-                if ((int)rmin.size() <= y - ymin) { rmin.resize(y - ymin + 1, 1 << 30); rmax.resize(y - ymin + 1, -1); }
-                rmin[y - ymin] = std::min(rmin[y - ymin], xx);
-                rmax[y - ymin] = std::max(rmax[y - ymin], xx);
-                for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
-                    int ny = y + dy, nx = xx + dx;
-                    if (ny < ymin || ny >= rh || nx < 0 || nx >= rw) continue;
-                    size_t j = (size_t)ny * rw + nx;
-                    if (!seen[j] && pred[j] > det_thresh) { seen[j] = 1; stack.push_back((int)j); }
-                }
-            }
-            std::vector<Pt> pts;
-            pts.reserve(rmin.size() * 2);
-            for (size_t idx = 0; idx < rmin.size(); idx++) if (rmax[idx] >= 0) {
-                pts.push_back({(float)rmin[idx], (float)(ymin + (int)idx)});
-                pts.push_back({(float)rmax[idx], (float)(ymin + (int)idx)});
-            }
-            Pt b[4]; float bw, bh;
-            if (!min_area_rect(pts, b, bw, bh)) continue;
-            if (std::min(bw, bh) < 3) continue;
-            order_box(b);
-            float fx0 = 1e9f, fx1 = -1e9f, fy0 = 1e9f, fy1 = -1e9f;
-            for (auto& q : b) { fx0 = std::min(fx0, q.x); fx1 = std::max(fx1, q.x); fy0 = std::min(fy0, q.y); fy1 = std::max(fy1, q.y); }
-            int xa = std::max(0, std::min((int)std::floor(fx0), rw - 1)), xb = std::max(0, std::min((int)std::ceil(fx1), rw - 1));
-            int ya = std::max(0, std::min((int)std::floor(fy0), rh - 1)), yb = std::max(0, std::min((int)std::ceil(fy1), rh - 1));
-            Pt q[4];
-            for (int m = 0; m < 4; m++) q[m] = {std::floor(b[m].x - xa) + xa, std::floor(b[m].y - ya) + ya};
-            double sum = 0; long cnt = 0;
-            for (int y = ya; y <= yb; y++) for (int xx = xa; xx <= xb; xx++) {
-                bool pos = true, neg = true;
-                for (int m = 0; m < 4; m++) {
-                    Pt a = q[m], c = q[(m + 1) & 3];
-                    double cr = (double)(c.x - a.x) * (y - a.y) - (double)(c.y - a.y) * (xx - a.x);
-                    if (cr < 0) pos = false;
-                    if (cr > 0) neg = false;
-                }
-                if (pos || neg) { sum += pred[(size_t)y * rw + xx]; cnt++; }
-            }
-            if (cnt == 0 || sum / cnt < box_thresh) continue;
-            float wlen = dist(b[0], b[1]), hlen = dist(b[0], b[3]);
-            if (wlen < 1e-6f || hlen < 1e-6f) continue;
-            float d = wlen * hlen * unclip / (2 * (wlen + hlen));
-            if (std::min(wlen, hlen) + 2 * d < 5) continue;
-            Pt u = {(b[1].x - b[0].x) / wlen, (b[1].y - b[0].y) / wlen}, v = {(b[3].x - b[0].x) / hlen, (b[3].y - b[0].y) / hlen};
-            Pt e[4] = {{b[0].x - d * u.x - d * v.x, b[0].y - d * u.y - d * v.y},
-                       {b[1].x + d * u.x - d * v.x, b[1].y + d * u.y - d * v.y},
-                       {b[2].x + d * u.x + d * v.x, b[2].y + d * u.y + d * v.y},
-                       {b[3].x - d * u.x + d * v.x, b[3].y - d * u.y + d * v.y}};
-            order_box(e);
-            Box bx;
-            for (int m = 0; m < 4; m++) {
-                bx.p[m].x = (float)std::max(0.0, std::min(std::nearbyint(e[m].x * ws), (double)w));
-                bx.p[m].y = (float)std::max(0.0, std::min(std::nearbyint(e[m].y * hs), (double)h));
-            }
-            boxes.push_back(bx);
         }
         sort_boxes_reading_order(boxes);
         return boxes;
     }
 
-    // 统一检测入口：普通图直接单桶检测；长图或 det_limit > 1280 自动切块 + 去重 + 跨切口合并
+    // 统一检测入口：普通图直接单桶检测（零拷贝写入 MLMultiArray）；长图或 det_limit > 1280 自动切块 + 去重 + 跨切口合并
     std::vector<Box> detect_image(const ImageView& img) {
         if (!needs_tiling(img.w, img.h)) {
             int rh = 0, rw = 0;
-            int k = pick_det_bucket(img.w, img.h, rh, rw);
-            int pad_h = kDetBuckets[k].h, pad_w = kDetBuckets[k].w;
-            std::vector<__fp16> det_fp16((size_t)3 * pad_h * pad_w);
-            det_preprocess_to_fp16(img, rw, rh, pad_w, pad_h, det_fp16.data(), (size_t)pad_h * pad_w, (size_t)pad_w);
-            return run_det_from_pre(img.w, img.h, rh, rw, k, det_fp16);
+            int k = pick_and_load_det_bucket_with_limit(img.w, img.h, std::min(det_limit, 1280), rh, rw);
+            return run_det_direct(img, rh, rw, k);
         }
 
         // 计算切块方案（最多 64 块）
@@ -1526,7 +1888,6 @@ struct FastOcrEngine {
             float cut_tol = 0.f;
         };
         std::vector<TileBox> cands;
-        std::vector<__fp16> det_fp16;
 
         for (int ty = 0; ty < (int)y_tiles.size(); ty++) {
             int y0 = y_tiles[ty].first, th = y_tiles[ty].second;
@@ -1534,12 +1895,8 @@ struct FastOcrEngine {
                 int x0 = x_tiles[tx].first, tw = x_tiles[tx].second;
                 ImageView sub = img.subview(x0, y0, tw, th);
                 int rh = 0, rw = 0;
-                int k = pick_det_bucket_with_limit(tw, th, 1280, rh, rw);
-                int pad_h = kDetBuckets[k].h, pad_w = kDetBuckets[k].w;
-                size_t need = (size_t)3 * pad_h * pad_w;
-                if (det_fp16.size() < need) det_fp16.resize(need);
-                det_preprocess_to_fp16(sub, rw, rh, pad_w, pad_h, det_fp16.data(), (size_t)pad_h * pad_w, (size_t)pad_w);
-                auto tboxes = run_det_from_pre(tw, th, rh, rw, k, det_fp16);
+                int k = pick_and_load_det_bucket_with_limit(tw, th, 1280, rh, rw);
+                auto tboxes = run_det_direct(sub, rh, rw, k);
                 for (auto& b : tboxes) {
                     for (int m = 0; m < 4; m++) {
                         b.p[m].x += (float)x0;
@@ -1998,32 +2355,29 @@ struct FastOcrEngine {
                 bool use_small;
                 int B, W, take;
                 std::vector<int> line_idxs;
-                std::vector<__fp16> tbuf;
+                std::vector<int> rws;
             };
             std::vector<SingleBatch> lane_jobs[2];
             for (int lane = 0; lane < 2; lane++) {
-                CoreMLStatic* sml_models = (lane == 0) ? rec_ane_small : rec_gpu_small;
                 for (int b = 0; b < 3; b++) {
                     auto& vec = buckets[lane][b];
                     size_t pos = 0;
                     const int W = kRecBig[b].w;
                     const int bigB = kRecBig[b].b;
                     const int smallB = kRecSmall[b].b;
-                    const size_t one_sz = (size_t)3 * rec_h * W;
                     while (pos < vec.size()) {
                         int rem = (int)(vec.size() - pos);
-                        bool use_small = (rem <= smallB && sml_models[b].loaded);
+                        bool sml_failed = (lane == 0 ? rec_ane_small_failed[b] : rec_gpu_small_failed[b]).load(std::memory_order_acquire);
+                        bool use_small = (rem <= smallB && rec_small_present[b] && !sml_failed);
                         int B = use_small ? smallB : bigB;
                         int take = std::min(rem, B);
                         SingleBatch sb;
                         sb.b = b; sb.use_small = use_small; sb.B = B; sb.W = W; sb.take = take;
                         sb.line_idxs.resize(take);
-                        sb.tbuf.assign((size_t)B * one_sz, (__fp16)0.0f);
+                        sb.rws.resize(take);
                         for (int s = 0; s < take; s++) {
-                            int li = vec[pos + s].idx;
-                            sb.line_idxs[s] = li;
-                            fused_crop_resize_norm<__fp16>(img, boxes[li], rec_h, vec[pos + s].rw, W,
-                                                           sb.tbuf.data() + (size_t)s * one_sz);
+                            sb.line_idxs[s] = vec[pos + s].idx;
+                            sb.rws[s] = vec[pos + s].rw;
                         }
                         lane_jobs[lane].push_back(std::move(sb));
                         pos += take;
@@ -2031,8 +2385,43 @@ struct FastOcrEngine {
                 }
             }
 
-            std::mutex s2_mu;
-            std::vector<int> s2_list;
+            // Cascade stage-2: when CoreML srec small buckets are available (and GPU is allowed),
+            // collect <=1280px low-confidence lines and batch them on CoreML GPU, keeping MNN CPU
+            // workers for >1280px overflow, rec_engine="ane", or corrupt/missing srec fallback.
+            const bool run_s2 = (mode == FASTOCR_MODE_CASCADE && !small_nets.empty());
+            const bool use_gpu_s2 = (run_s2 && has_srec_s2);
+            std::mutex s2_gpu_mu;
+            std::vector<int> s2_gpu_list;
+            std::mutex fallback_mu;
+            std::vector<int> rec_fallback_lines;
+            BoundedQueue<int> s2_q(256);
+            ThreadGroup s2_th;
+            ScopeExit s2_close_guard{[&] { s2_q.close(); }};
+            if (run_s2 && !use_gpu_s2) {
+                int nw = std::max(1, (int)small_nets.size());
+                for (int w = 0; w < nw; w++) {
+                    s2_th.emplace_back([&, w] {
+                        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+                        try {
+                            int li = -1;
+                            while (s2_q.pop(li)) {
+                                float minp = 0.f;
+                                run_mnn_rec_line(img, boxes[li], small_nets[w], rec_h, rec_w, rec_max_w,
+                                                 chars2, lines[li].text, lines[li].score, minp);
+                            }
+                        } catch (...) { record_exc(std::current_exception()); }
+                    });
+                }
+            }
+            auto enqueue_s2 = [&](int li) {
+                if (!run_s2) return;
+                if (use_gpu_s2) {
+                    std::lock_guard<std::mutex> slk(s2_gpu_mu);
+                    s2_gpu_list.push_back(li);
+                } else {
+                    s2_q.push(li);
+                }
+            };
 
             ThreadGuard ov_thread;
             if (!overflow.empty()) {
@@ -2053,9 +2442,14 @@ struct FastOcrEngine {
                                         float minp = 0.f;
                                         run_mnn_rec_line(img, boxes[li], nets[w], rec_h, rec_w, rec_max_w,
                                                          active_chars, lines[li].text, lines[li].score, minp);
-                                        if (mode == FASTOCR_MODE_CASCADE && minp < cascade_thr) {
-                                            std::lock_guard<std::mutex> slk(s2_mu);
-                                            s2_list.push_back(li);
+                                        if (run_s2 && minp < cascade_thr) {
+                                            if (use_gpu_s2) {
+                                                float minp2 = 0.f;
+                                                run_mnn_rec_line(img, boxes[li], small_nets[w % small_nets.size()], rec_h, rec_w, rec_max_w,
+                                                                 chars2, lines[li].text, lines[li].score, minp2);
+                                            } else {
+                                                s2_q.push(li);
+                                            }
                                         }
                                     }
                                 } catch (...) { record_exc(std::current_exception()); }
@@ -2072,21 +2466,63 @@ struct FastOcrEngine {
                     CoreMLStatic* big_models = (lane == 0) ? rec_ane_big : rec_gpu_big;
                     CoreMLStatic* sml_models = (lane == 0) ? rec_ane_small : rec_gpu_small;
                     for (auto& jb : lane_jobs[lane]) {
-                        MLModel* mdl = jb.use_small ? sml_models[jb.b].model : big_models[jb.b].model;
-                        MLMultiArray* arr = jb.use_small
+                        bool use_sml = jb.use_small && ensure_rec_loaded(lane, true, jb.b, true);
+                        int eff_B = jb.B;
+                        if (!use_sml) {
+                            if (!ensure_rec_loaded(lane, false, jb.b, true)) {
+                                std::lock_guard<std::mutex> flk(fallback_mu);
+                                for (int s = 0; s < jb.take; s++) rec_fallback_lines.push_back(jb.line_idxs[s]);
+                                continue;
+                            }
+                            eff_B = kRecBig[jb.b].b;
+                        }
+                        MLModel* mdl = use_sml ? sml_models[jb.b].model : big_models[jb.b].model;
+                        MLMultiArray* arr = use_sml
                             ? (lane == 0 ? single_ane_small_in[jb.b] : single_gpu_small_in[jb.b])
                             : (lane == 0 ? single_ane_big_in[jb.b]   : single_gpu_big_in[jb.b]);
+                        const int W = jb.W;
+                        const size_t one_sz = (size_t)3 * rec_h * W;
+                        // Zero-copy crop directly into the MLMultiArray backing store
+                        @autoreleasepool {
+                            [arr getMutableBytesWithHandler:^(void* mutableBytes, NSInteger, NSArray<NSNumber*>* strides) {
+                                const size_t s0 = (size_t)strides[0].longLongValue;
+                                const size_t s1 = (size_t)strides[1].longLongValue;
+                                const size_t s2 = (size_t)strides[2].longLongValue;
+                                __fp16* dst_all = (__fp16*)mutableBytes;
+                                if (s2 == (size_t)W && s1 == (size_t)48 * W && s0 == one_sz) {
+                                    for (int s = 0; s < jb.take; s++) {
+                                        fused_crop_resize_norm<__fp16>(img, boxes[jb.line_idxs[s]], rec_h, jb.rws[s], W,
+                                                                       dst_all + (size_t)s * one_sz);
+                                    }
+                                    if (jb.take < eff_B) {
+                                        std::memset(dst_all + (size_t)jb.take * one_sz, 0,
+                                                    (size_t)(eff_B - jb.take) * one_sz * sizeof(__fp16));
+                                    }
+                                } else {
+                                    std::vector<__fp16> tmp((size_t)eff_B * one_sz, (__fp16)0.0f);
+                                    for (int s = 0; s < jb.take; s++) {
+                                        fused_crop_resize_norm<__fp16>(img, boxes[jb.line_idxs[s]], rec_h, jb.rws[s], W,
+                                                                       tmp.data() + (size_t)s * one_sz);
+                                    }
+                                    size_t plane_src = (size_t)48 * W;
+                                    for (int b_i = 0; b_i < eff_B; b_i++)
+                                        for (int c = 0; c < 3; c++) {
+                                            const __fp16* sp = tmp.data() + (size_t)b_i * one_sz + (size_t)c * plane_src;
+                                            __fp16* dp = dst_all + (size_t)b_i * s0 + (size_t)c * s1;
+                                            if (s2 == (size_t)W) std::memcpy(dp, sp, plane_src * sizeof(__fp16));
+                                            else for (int y = 0; y < 48; y++) std::memcpy(dp + (size_t)y * s2, sp + (size_t)y * W, (size_t)W * sizeof(__fp16));
+                                        }
+                                }
+                            }];
+                        }
                         std::vector<std::string> txts;
                         std::vector<float> scs, minps;
-                        run_coreml_rec_batch(mdl, arr, jb.tbuf.data(), jb.B, jb.W, jb.take, active_chars, txts, scs, minps);
+                        run_coreml_rec_batch(mdl, arr, nullptr, eff_B, W, jb.take, active_chars, txts, scs, minps);
                         for (int s = 0; s < jb.take; s++) {
                             int li = jb.line_idxs[s];
                             lines[li].text = std::move(txts[s]);
                             lines[li].score = scs[s];
-                            if (mode == FASTOCR_MODE_CASCADE && minps[s] < cascade_thr) {
-                                std::lock_guard<std::mutex> slk(s2_mu);
-                                s2_list.push_back(li);
-                            }
+                            if (run_s2 && minps[s] < cascade_thr) enqueue_s2(li);
                         }
                     }
                 } catch (...) { record_exc(std::current_exception()); }
@@ -2104,29 +2540,72 @@ struct FastOcrEngine {
             }
 
             ov_thread.join();
+            s2_q.close();
+            s2_th.join_all();
             if (first_exc) std::rethrow_exception(first_exc);
 
-            if (mode == FASTOCR_MODE_CASCADE && !s2_list.empty()) {
-                std::sort(s2_list.begin(), s2_list.end());
-                std::atomic<size_t> c2{0};
-                int nw = std::min((int)small_nets.size(), (int)s2_list.size());
-                ThreadGroup th;
+            // Graceful MNN fallback for any CoreML rec bucket that failed to compile/load at runtime.
+            if (!rec_fallback_lines.empty()) {
+                auto& nets = (mode == FASTOCR_MODE_ACCURATE) ? small_nets : tiny_nets;
+                if (nets.empty()) throw std::runtime_error("CoreML recognition bucket failed and no MNN fallback is available");
+                std::atomic<size_t> fc{0};
+                int nw = std::min((int)nets.size(), (int)rec_fallback_lines.size());
+                ThreadGroup fth;
                 for (int w = 0; w < nw; w++) {
-                    th.emplace_back([&, w] {
+                    fth.emplace_back([&, w] {
                         try {
                             for (;;) {
-                                size_t j = c2.fetch_add(1);
-                                if (j >= s2_list.size()) break;
-                                int li = s2_list[j];
+                                size_t j = fc.fetch_add(1);
+                                if (j >= rec_fallback_lines.size()) break;
+                                int li = rec_fallback_lines[j];
                                 float minp = 0.f;
-                                run_mnn_rec_line(img, boxes[li], small_nets[w], rec_h, rec_w, rec_max_w,
-                                                 chars2, lines[li].text, lines[li].score, minp);
+                                run_mnn_rec_line(img, boxes[li], nets[w], rec_h, rec_w, rec_max_w,
+                                                 active_chars, lines[li].text, lines[li].score, minp);
+                                if (run_s2 && minp < cascade_thr) {
+                                    if (use_gpu_s2) {
+                                        std::lock_guard<std::mutex> slk(s2_gpu_mu);
+                                        s2_gpu_list.push_back(li);
+                                    } else {
+                                        float minp2 = 0.f;
+                                        run_mnn_rec_line(img, boxes[li], small_nets[w % small_nets.size()], rec_h, rec_w, rec_max_w,
+                                                         chars2, lines[li].text, lines[li].score, minp2);
+                                    }
+                                }
                             }
                         } catch (...) { record_exc(std::current_exception()); }
                     });
                 }
-                th.join_all();
+                fth.join_all();
                 if (first_exc) std::rethrow_exception(first_exc);
+            }
+
+            if (use_gpu_s2 && !s2_gpu_list.empty()) {
+                std::sort(s2_gpu_list.begin(), s2_gpu_list.end());
+                std::vector<S2Item> s2_buckets[3];
+                for (int li : s2_gpu_list) {
+                    float cw = std::max(dist(boxes[li].p[0], boxes[li].p[1]), dist(boxes[li].p[2], boxes[li].p[3]));
+                    float ch = std::max(dist(boxes[li].p[0], boxes[li].p[3]), dist(boxes[li].p[1], boxes[li].p[2]));
+                    double ratio = (ch / cw >= 1.5f) ? (double)ch / cw : (double)cw / ch;
+                    int lrw = std::max(1, std::min(1280, (int)std::ceil(rec_h * ratio)));
+                    int bid = (lrw <= 320) ? 0 : (lrw <= 640 ? 1 : 2);
+                    s2_buckets[bid].push_back({&img, boxes[li], lrw, &lines[li]});
+                }
+                for (int b = 0; b < 3; b++) {
+                    const auto& vec = s2_buckets[b];
+                    int B = kSRecSmall[b].b;
+                    for (size_t pos = 0; pos < vec.size(); pos += (size_t)B) {
+                        int take = (int)std::min((size_t)B, vec.size() - pos);
+                        if (!run_srec_s2_gpu_batch(b, vec.data() + pos, take)) {
+                            // Safe: ov_thread, s2_th, and fth have all joined; this thread owns small_nets[0].
+                            for (int s = 0; s < take; s++) {
+                                float minp = 0.f;
+                                const auto& item = vec[pos + s];
+                                run_mnn_rec_line(*item.img, item.box, small_nets[0], rec_h, rec_w, rec_max_w,
+                                                 chars2, item.target->text, item.target->score, minp);
+                            }
+                        }
+                    }
+                }
             }
         }
         finalize_lines(lines, img.coord_sx, img.coord_sy, use_det && use_rec);
@@ -2170,12 +2649,14 @@ struct FastOcrEngine {
             std::vector<__fp16> tensor_data;
         };
         struct CpuRecTask { int fi; int li; std::shared_ptr<ImageView> img; Box box; bool stage1_tiny; };
+        struct S2GpuTask { int fi; int li; int rw; int bid; std::shared_ptr<ImageView> img; Box box; };
 
         BoundedQueue<DecItem> dec_q(4);
         BoundedQueue<DetItem> det_q(4);
         BoundedQueue<std::unique_ptr<FullBatchTask>> batch_q_ane(8);
         BoundedQueue<std::unique_ptr<FullBatchTask>> batch_q_gpu(8);
         BoundedQueue<CpuRecTask> cpu_q(256);
+        BoundedQueue<S2GpuTask> s2_gpu_q(256);
 
         // Stage 0: 多线程解码 + 普通图预缩放（所有线程均由 RAII 守卫管理，异常展开先关队列再 join）
         std::atomic<int> next_fi{0};
@@ -2186,6 +2667,7 @@ struct FastOcrEngine {
         ThreadGroup workers;
         ThreadGuard pack_th;
         ThreadGroup rec_th;
+        ThreadGuard s2_gpu_th;
         ThreadGuard rec_closer;
         ThreadGroup cpu_th;
         ScopeExit close_queues_guard{[&] {
@@ -2193,6 +2675,7 @@ struct FastOcrEngine {
             det_q.close();
             batch_q_ane.close();
             batch_q_gpu.close();
+            s2_gpu_q.close();
             cpu_q.close();
         }};
 
@@ -2222,7 +2705,7 @@ struct FastOcrEngine {
                             int bk = pick_det_bucket(img->w, img->h, rh, rw);
                             int pad_h = kDetBuckets[bk].h, pad_w = kDetBuckets[bk].w;
                             std::vector<__fp16> det_fp16((size_t)3 * pad_h * pad_w);
-                            det_preprocess_to_fp16(*img, rw, rh, pad_w, pad_h, det_fp16.data(), (size_t)pad_h * pad_w, (size_t)pad_w);
+                            det_preprocess_to_fp16(*img, rw, rh, pad_w, pad_h, det_fp16.data(), (size_t)pad_h * pad_w, (size_t)pad_w, false);
                             dec_q.push({fi, std::move(img), false, rh, rw, bk, std::move(det_fp16)});
                         }
                     } catch (const std::exception& e) {
@@ -2245,7 +2728,7 @@ struct FastOcrEngine {
             while (dec_q.pop(it)) {
                 try {
                     auto boxes = it.tiled ? detect_image(*it.img)
-                                          : run_det_from_pre(it.img->w, it.img->h, it.rh, it.rw, it.k, it.det_fp16);
+                                          : run_det_from_pre(*it.img, it.rh, it.rw, it.k, it.det_fp16);
                     all_lines[it.fi].resize(boxes.size());
                     for (size_t i = 0; i < boxes.size(); i++) all_lines[it.fi][i].box = boxes[i];
                     det_q.push({it.fi, std::move(it.img), std::move(boxes)});
@@ -2357,8 +2840,9 @@ struct FastOcrEngine {
                 batch_q_gpu.close();
             }));
 
-            auto spawn_worker = [&](CoreMLStatic* models, BoundedQueue<std::unique_ptr<FullBatchTask>>& q) {
-                rec_th.emplace_back([&, models] {
+            const bool batch_gpu_s2 = (mode == FASTOCR_MODE_CASCADE && has_srec_s2);
+            auto spawn_worker = [&](int lane, CoreMLStatic* models, BoundedQueue<std::unique_ptr<FullBatchTask>>& q) {
+                rec_th.emplace_back([&, lane, models] {
                     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
                     MLMultiArray* in_arr[3] = {nullptr, nullptr, nullptr};
                     @autoreleasepool {
@@ -2373,6 +2857,14 @@ struct FastOcrEngine {
                     std::unique_ptr<FullBatchTask> tk;
                     while (q.pop(tk)) {
                         try {
+                            if (!in_arr[tk->bid] || !ensure_rec_loaded(lane, false, tk->bid, false)) {
+                                // Graceful degradation: route this bucket's lines to MNN CPU workers.
+                                for (int s = 0; s < tk->valid_n; s++) {
+                                    const auto& ref = tk->items[s];
+                                    cpu_q.push({ref.fi, ref.li, ref.img, ref.box, mode != FASTOCR_MODE_ACCURATE});
+                                }
+                                continue;
+                            }
                             std::vector<std::string> txts;
                             std::vector<float> scs, minps;
                             run_coreml_rec_batch(models[tk->bid].model, in_arr[tk->bid],
@@ -2384,7 +2876,11 @@ struct FastOcrEngine {
                                 ln.text = std::move(txts[s]);
                                 ln.score = scs[s];
                                 if (mode == FASTOCR_MODE_CASCADE && minps[s] < cascade_thr) {
-                                    cpu_q.push({ref.fi, ref.li, ref.img, ref.box, false});
+                                    if (batch_gpu_s2 && !srec_s2_failed[tk->bid].load(std::memory_order_acquire)) {
+                                        s2_gpu_q.push({ref.fi, ref.li, ref.rw, tk->bid, ref.img, ref.box});
+                                    } else {
+                                        cpu_q.push({ref.fi, ref.li, ref.img, ref.box, false});
+                                    }
                                 }
                             }
                         } catch (const std::exception& e) {
@@ -2396,16 +2892,44 @@ struct FastOcrEngine {
                 });
             };
 
-            if (use_ane) spawn_worker(rec_ane_big, batch_q_ane);
-            if (use_gpu) spawn_worker(rec_gpu_big, batch_q_gpu);
+            if (use_ane) spawn_worker(0, rec_ane_big, batch_q_ane);
+            if (use_gpu) spawn_worker(1, rec_gpu_big, batch_q_gpu);
 
-            rec_closer = ThreadGuard(std::thread([&] {
-                try {
-                    pack_th.join();
-                    rec_th.join_all();
-                } catch (const std::exception& e) { set_fatal(e.what()); } catch (...) { set_fatal(nullptr); }
-                cpu_q.close();
-            }));
+            if (batch_gpu_s2) {
+                s2_gpu_th = ThreadGuard(std::thread([&] {
+                    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                    std::vector<S2GpuTask> pool[3];
+                    auto flush_b = [&](int b) {
+                        if (pool[b].empty()) return;
+                        try {
+                            std::vector<S2Item> items;
+                            items.reserve(pool[b].size());
+                            for (const auto& t : pool[b]) {
+                                items.push_back({t.img.get(), t.box, t.rw, &all_lines[t.fi][t.li]});
+                            }
+                            if (!run_srec_s2_gpu_batch(b, items.data(), (int)items.size())) {
+                                // Never touch small_nets from s2_gpu_th; route to cpu_q so cpu_th
+                                // owns small_nets[w] exclusively (cpu_q stays open until s2_gpu_th joins).
+                                for (const auto& t : pool[b]) {
+                                    cpu_q.push({t.fi, t.li, t.img, t.box, false});
+                                }
+                            }
+                        } catch (const std::exception& e) {
+                            for (const auto& t : pool[b]) set_item_err(t.fi, e.what());
+                        } catch (...) {
+                            for (const auto& t : pool[b]) set_item_err(t.fi, "Unknown CoreML srec stage-2 error");
+                        }
+                        pool[b].clear();
+                    };
+                    S2GpuTask t;
+                    while (s2_gpu_q.pop(t)) {
+                        int b = t.bid;
+                        pool[b].push_back(std::move(t));
+                        if ((int)pool[b].size() == kSRecSmall[b].b) flush_b(b);
+                    }
+                    for (int b = 0; b < 3; b++) flush_b(b);
+                }));
+            }
 
             int pool_cap = (mode == FASTOCR_MODE_ACCURATE) ? (int)small_nets.size() : (int)tiny_nets.size();
             int n_cpu = std::max(1, std::min(cpu_workers, pool_cap));
@@ -2436,6 +2960,19 @@ struct FastOcrEngine {
                     }
                 });
             }
+
+            rec_closer = ThreadGuard(std::thread([&] {
+                try {
+                    pack_th.join();
+                    rec_th.join_all();
+                } catch (const std::exception& e) { set_fatal(e.what()); } catch (...) { set_fatal(nullptr); }
+                s2_gpu_q.close();
+                try {
+                    s2_gpu_th.join();
+                } catch (const std::exception& e) { set_fatal(e.what()); } catch (...) { set_fatal(nullptr); }
+                cpu_q.close();
+            }));
+
             dec_closer.join(); det_th.join(); rec_closer.join();
             cpu_th.join_all();
         }
@@ -2564,17 +3101,15 @@ FastOcrEngine* fastocr_create(const FastOcrConfig* cfg) {
         return nullptr;
     }
 
-    @autoreleasepool {
+    // Verify CoreML model files exist on disk without eagerly compiling/loading every bucket:
+    // each bucket is compiled and loaded on first use (ensure_det_loaded / ensure_rec_loaded),
+    // cutting startup latency and RSS dramatically on 8 GB Macs.
+    {
         int det_ok = 0;
         for (int k = 0; k < kNumDetBuckets; k++) {
-            NSURL* u = ensure_compiled_coreml(eng->coreml_dir + "/" + kDetBuckets[k].fname, eng->ephemeral_mlmodelc);
-            if (u && eng->det_models[k].load(u, MLComputeUnitsCPUAndNeuralEngine)) {
-                NSError* err = nil;
-                eng->det_in[k] = [[MLMultiArray alloc]
-                    initWithShape:@[@1, @3, @(kDetBuckets[k].h), @(kDetBuckets[k].w)]
-                         dataType:MLMultiArrayDataTypeFloat16
-                            error:&err];
-                if (eng->det_in[k] && !err) det_ok++;
+            if (coreml_model_exists(eng->coreml_dir + "/" + kDetBuckets[k].fname)) {
+                eng->det_present[k].store(true, std::memory_order_relaxed);
+                det_ok++;
             }
         }
         if (det_ok == 0) {
@@ -2584,51 +3119,25 @@ FastOcrEngine* fastocr_create(const FastOcrConfig* cfg) {
 
         const RecBucketSpec* big_specs = (eng->mode == FASTOCR_MODE_ACCURATE) ? kSRecBig : kRecBig;
         const RecBucketSpec* sml_specs = (eng->mode == FASTOCR_MODE_ACCURATE) ? kSRecSmall : kRecSmall;
-        const bool need_ane = (eng->rec_engine == FASTOCR_REC_ANE || eng->rec_engine == FASTOCR_REC_BOTH);
-        const bool need_gpu = (eng->rec_engine == FASTOCR_REC_GPU || eng->rec_engine == FASTOCR_REC_BOTH);
         bool all_big_ok = true;
         for (int b = 0; b < 3; b++) {
-            NSURL* ub = ensure_compiled_coreml(eng->coreml_dir + "/" + big_specs[b].fname, eng->ephemeral_mlmodelc);
-            if (!ub) { all_big_ok = false; break; }
-            NSError* err = nil;
-            if (need_ane) {
-                if (!eng->rec_ane_big[b].load(ub, MLComputeUnitsCPUAndNeuralEngine)) { all_big_ok = false; break; }
-                eng->single_ane_big_in[b] = [[MLMultiArray alloc]
-                    initWithShape:@[@(big_specs[b].b), @3, @48, @(big_specs[b].w)]
-                         dataType:MLMultiArrayDataTypeFloat16
-                            error:&err];
-                if (!eng->single_ane_big_in[b] || err) { all_big_ok = false; break; }
-            }
-            if (need_gpu) {
-                if (!eng->rec_gpu_big[b].load(ub, MLComputeUnitsCPUAndGPU)) { all_big_ok = false; break; }
-                eng->single_gpu_big_in[b] = [[MLMultiArray alloc]
-                    initWithShape:@[@(big_specs[b].b), @3, @48, @(big_specs[b].w)]
-                         dataType:MLMultiArrayDataTypeFloat16
-                            error:&err];
-                if (!eng->single_gpu_big_in[b] || err) { all_big_ok = false; break; }
-            }
-
-            NSURL* us = ensure_compiled_coreml(eng->coreml_dir + "/" + sml_specs[b].fname, eng->ephemeral_mlmodelc);
-            if (us) {
-                if (need_ane && eng->rec_ane_small[b].load(us, MLComputeUnitsCPUAndNeuralEngine)) {
-                    eng->single_ane_small_in[b] = [[MLMultiArray alloc]
-                        initWithShape:@[@(sml_specs[b].b), @3, @48, @(sml_specs[b].w)]
-                             dataType:MLMultiArrayDataTypeFloat16
-                                error:&err];
-                }
-                if (need_gpu && eng->rec_gpu_small[b].load(us, MLComputeUnitsCPUAndGPU)) {
-                    eng->single_gpu_small_in[b] = [[MLMultiArray alloc]
-                        initWithShape:@[@(sml_specs[b].b), @3, @48, @(sml_specs[b].w)]
-                             dataType:MLMultiArrayDataTypeFloat16
-                                error:&err];
-                }
-            }
+            eng->rec_big_present[b] = coreml_model_exists(eng->coreml_dir + "/" + big_specs[b].fname);
+            if (!eng->rec_big_present[b]) all_big_ok = false;
+            eng->rec_small_present[b] = coreml_model_exists(eng->coreml_dir + "/" + sml_specs[b].fname);
         }
         if (all_big_ok) {
             eng->coreml_rec_ready = true;
         } else if (eng->mode != FASTOCR_MODE_ACCURATE) {
             set_last_error("fastocr_create: failed to load required CoreML recognition models in " + eng->coreml_dir);
             return nullptr;
+        }
+        if (eng->mode == FASTOCR_MODE_CASCADE && eng->rec_engine != FASTOCR_REC_ANE) {
+            bool all_s2 = true;
+            for (int b = 0; b < 3; b++) {
+                eng->srec_s2_present[b] = coreml_model_exists(eng->coreml_dir + "/" + kSRecSmall[b].fname);
+                if (!eng->srec_s2_present[b]) all_s2 = false;
+            }
+            eng->has_srec_s2 = all_s2;
         }
     }
 

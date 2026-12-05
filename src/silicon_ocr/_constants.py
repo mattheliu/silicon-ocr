@@ -6,7 +6,7 @@ from pathlib import Path
 PACKAGE_NAME = "silicon-ocr"
 MODULE_NAME = "silicon_ocr"
 CLI_NAME = "silicon-ocr"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 ENV_MODELS_DIR = "SILICON_OCR_MODELS"
 ENV_CACHE_DIR = "SILICON_OCR_CACHE_DIR"

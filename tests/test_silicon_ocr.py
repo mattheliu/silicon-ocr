@@ -1375,3 +1375,115 @@ def test_cli_errors_are_one_line_and_duplicates_are_reported(tmp_path: Path):
     assert "duplicate path" in r.stderr
     assert "Traceback" not in r.stderr and "error:" in r.stderr
     assert r.stdout == ""
+
+
+def _make_symlink_model_dir(dst: Path, corrupt_names: tuple[str, ...]) -> Path:
+    coreml_d, tiny_mnn, small_mnn, dict1, dict2 = resolve_model_paths()
+    cm_dst = dst / "models_coreml"
+    mnn_dst = dst / "models_mnn"
+    cm_dst.mkdir(parents=True, exist_ok=True)
+    mnn_dst.mkdir(parents=True, exist_ok=True)
+    for item in Path(coreml_d).iterdir():
+        target = cm_dst / item.name
+        if item.name in corrupt_names:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "Data").write_bytes(b"not a valid coreml model")
+        else:
+            target.symlink_to(item)
+    for f in (tiny_mnn, small_mnn, dict1, dict2):
+        p = Path(f)
+        if p.exists() and not (mnn_dst / p.name).exists():
+            (mnn_dst / p.name).symlink_to(p)
+    return dst
+
+
+@REQUIRES_MODELS
+def test_corrupt_srec_batch_cascade_no_race_and_graceful_fallback(tmp_path: Path):
+    # Reproduces the batch cascade race where s2_gpu_th fails to load corrupt srec_*
+    # while cpu_th concurrently processes >1280px overflow lines on small_nets.
+    mdir = _make_symlink_model_dir(
+        tmp_path / "models_corrupt_srec",
+        ("srec_4x320.mlpackage", "srec_4x640.mlpackage", "srec_2x1280.mlpackage"),
+    )
+    normal_bgr = np.asarray(
+        _make_text_image(["Cascade Fallback 101", "Second Line 202"], width=520)
+    )[:, :, ::-1].copy()
+    # Wide single line (>1280px at 48px rec height -> ratio > 26.7) to exercise overflow cpu_th concurrently
+    im_wide = Image.new("RGB", (1800, 120), (255, 255, 255))
+    draw = ImageDraw.Draw(im_wide)
+    draw.text((20, 38), "OVERFLOW " * 14 + "END", fill=(10, 10, 10), font=_find_font(size=24))
+    wide_bgr = np.asarray(im_wide)[:, :, ::-1].copy()
+
+    # Run batch FIRST on a fresh engine so s2_gpu_th itself hits ensure_srec_s2_loaded failure
+    # concurrently with cpu_th processing overflow lines (cascade_thr=1.01 forces all lines to stage-2).
+    batch_imgs = [wide_bgr, normal_bgr, wide_bgr, normal_bgr, wide_bgr, normal_bgr]
+    ocr_batch = RapidOCR(mode="cascade", model_dir=str(mdir), cascade_thr=1.01, cpu_workers=2)
+    try:
+        for _ in range(2):
+            pages, _ = ocr_batch.batch(batch_imgs, on_error="raise")
+            assert len(pages) == len(batch_imgs)
+            for idx in (1, 3, 5):
+                assert pages[idx].txts and any("Cascade" in t for t in pages[idx].txts), pages[idx].txts
+            for idx in (0, 2, 4):
+                assert pages[idx].txts and any("OVERFLOW" in t for t in pages[idx].txts), pages[idx].txts
+    finally:
+        ocr_batch.close()
+
+    # Fresh engine for single-image fallback too
+    ocr_single = RapidOCR(mode="cascade", model_dir=str(mdir), cascade_thr=1.01, cpu_workers=2)
+    try:
+        for _ in range(2):
+            r_single = ocr_single(normal_bgr)
+            assert r_single.txts and any("Cascade" in t for t in r_single.txts), r_single.txts
+    finally:
+        ocr_single.close()
+
+
+@REQUIRES_MODELS
+def test_corrupt_det_and_rec_buckets_gracefully_degrade(tmp_path: Path):
+    page_bgr = np.asarray(
+        _make_text_image(["Degrade Test 2026", "Bucket Fallback 88"], width=520)
+    )[:, :, ::-1].copy()
+
+    # 1. Corrupt smaller det buckets -> fresh engine must degrade in batch (run_det_from_pre) AND single-image
+    mdir_det = _make_symlink_model_dir(
+        tmp_path / "models_corrupt_det",
+        ("det_640x640.mlpackage", "det_640x960.mlpackage", "det_960x640.mlpackage"),
+    )
+    ocr_det_b = RapidOCR(mode="cascade", model_dir=str(mdir_det))
+    try:
+        for _ in range(2):
+            pages, _ = ocr_det_b.batch([page_bgr, page_bgr], on_error="raise")
+            assert all(p.txts and any("Degrade" in t for t in p.txts) for p in pages)
+    finally:
+        ocr_det_b.close()
+
+    ocr_det_s = RapidOCR(mode="cascade", model_dir=str(mdir_det))
+    try:
+        for _ in range(2):
+            r = ocr_det_s(page_bgr)
+            assert r.txts and any("Degrade" in t for t in r.txts), r.txts
+    finally:
+        ocr_det_s.close()
+
+    # 2. Corrupt CoreML rec buckets -> fresh engine must degrade to MNN in batch AND single-image
+    mdir_rec = _make_symlink_model_dir(
+        tmp_path / "models_corrupt_rec",
+        ("rec_16x320.mlpackage", "rec_4x320.mlpackage", "srec_16x320.mlpackage", "srec_4x320.mlpackage"),
+    )
+    for mode in ("cascade", "accurate"):
+        ocr_rec_b = RapidOCR(mode=mode, model_dir=str(mdir_rec))
+        try:
+            for _ in range(2):
+                pages, _ = ocr_rec_b.batch([page_bgr, page_bgr], on_error="raise")
+                assert all(p.txts and any("Degrade" in t for t in p.txts) for p in pages), mode
+        finally:
+            ocr_rec_b.close()
+
+        ocr_rec_s = RapidOCR(mode=mode, model_dir=str(mdir_rec))
+        try:
+            for _ in range(2):
+                r = ocr_rec_s(page_bgr)
+                assert r.txts and any("Degrade" in t for t in r.txts), (mode, r.txts)
+        finally:
+            ocr_rec_s.close()

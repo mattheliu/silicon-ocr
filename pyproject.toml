@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "silicon-ocr"
-version = "0.1.0"
+version = "0.2.0"
 description = "Independent Apple Silicon (ANE + GPU + CPU) PP-OCRv6 engine with RapidOCR/PaddleOCR-compatible call styles; not affiliated with RapidAI or PaddlePaddle"
 authors = [{name = "mattheliu"}]
 readme = "README.md"
