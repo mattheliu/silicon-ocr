@@ -1,6 +1,6 @@
 # The sdist carries everything needed to build the native library from source
 # (./third_party/build_deps.sh, then ./native/build_dylib.sh), but no prebuilt binary.
-include LICENSE THIRD_PARTY_NOTICES.md README.md
+include LICENSE THIRD_PARTY_NOTICES.md README.md README_zh.md
 recursive-include native *.mm *.h *.sh *.txt
 include third_party/build_deps.sh
 recursive-include scripts *.py *.sh
