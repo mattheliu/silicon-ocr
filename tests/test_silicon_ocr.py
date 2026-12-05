@@ -1022,9 +1022,13 @@ def test_tiling_does_not_chain_merge_neighbouring_words_or_columns(cascade_ocr: 
         for _ in range(4):
             d.text((x, 80), "Total", font=font, fill=(0, 0, 0))
             x += int(font.getlength("Total")) + 60
-        tiled = _texts(cascade_ocr(np.asarray(im)[:, :, ::-1].copy()))
+        res_tiled = cascade_ocr(np.asarray(im)[:, :, ::-1].copy())
+        tiled = _texts(res_tiled)
         ctrl = _texts(cascade_ocr(np.asarray(im.crop((700, 0, 1800, 200)))[:, :, ::-1].copy()))
-        assert tiled == ctrl == ["Total"] * 4, f"offset {off}: tiled {tiled} vs untiled {ctrl}"
+        assert tiled == ctrl == ["Total"] * 4, (
+            f"offset {off}: tiled {tiled} boxes={None if res_tiled.boxes is None else res_tiled.boxes.tolist()} "
+            f"scores={res_tiled.scores} vs untiled {ctrl}"
+        )
 
     # Two text columns a few px apart, the left one crossing the x cuts at 1120 / 1280: lines of
     # the left column must not be glued to the right column (seen on side-by-side form pages).
