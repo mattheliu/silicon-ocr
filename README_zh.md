@@ -13,7 +13,7 @@
 
 > 独立开源项目，与 RapidAI 或 PaddlePaddle 官方无隶属关系。
 
-![XFUND A4 Stepped Benchmark](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/benchmark_linechart.png)
+![silicon-ocr — Apple Silicon 原生本地 OCR](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/social_preview.png)
 
 ---
 
@@ -127,6 +127,8 @@ curl -X POST http://127.0.0.1:8123/ocr --data-binary @page.jpg
 ---
 
 ## 速度与精度（实测数据）
+
+![silicon-ocr v0.2.0 实测对比信息图](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/benchmark_infographic_zh.png)
 
 以下所有 `silicon-ocr` 数值均**原样取自** [bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json)（基于 `v0.2.0` 由 [bench/run_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/run_benchmark.py) 录制、[bench/plot_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/plot_benchmark.py) 绘图）。
 

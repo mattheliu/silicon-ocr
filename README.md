@@ -13,7 +13,7 @@ Runs PP-OCRv6 on the **Apple Neural Engine (ANE) + GPU + CPU** inside a single 1
 
 > Independent open-source project — not affiliated with or endorsed by RapidAI or PaddlePaddle.
 
-![XFUND A4 Stepped Benchmark](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/benchmark_linechart.png)
+![silicon-ocr — Native Apple Silicon OCR](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/social_preview.png)
 
 ---
 
@@ -144,6 +144,8 @@ Lookup order: `model_dir` argument → `SILICON_OCR_MODELS` env var → `~/.cach
 ---
 
 ## Benchmarks & Accuracy
+
+![XFUND A4 Stepped Benchmark](https://raw.githubusercontent.com/mattheliu/silicon-ocr/main/docs/benchmark_linechart.png)
 
 Every `silicon-ocr` latency and accuracy number below is taken **verbatim** from [bench/results.json](https://github.com/mattheliu/silicon-ocr/blob/main/bench/results.json) (recorded on `v0.2.0` by [bench/run_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/run_benchmark.py) and plotted by [bench/plot_benchmark.py](https://github.com/mattheliu/silicon-ocr/blob/main/bench/plot_benchmark.py)).
 
