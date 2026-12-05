@@ -2135,21 +2135,33 @@ struct FastOcrEngine {
                         if (std::min(a.x1, b.x1) <= std::max(a.x0, b.x0) ||
                             std::min(a.y1, b.y1) <= std::max(a.y0, b.y0)) continue;
 
-                        // A box truncated by a cut of its own tile that lies mostly (>= 70% of its area)
-                        // inside a box from another tile is the cut-off copy of that box. Drop it before
-                        // the same-line test: a narrow sliver of a word is taller than wide, so its main
-                        // axis looks vertical and the angle gate below would otherwise keep it.
+                        // A box truncated by a cut of its own tile that lies mostly inside a box from
+                        // another tile is the cut-off copy of that box. Drop it before the same-line test:
+                        // a narrow sliver of a word is taller than wide, so its main axis looks vertical
+                        // and the angle gate below would otherwise keep it. When the larger box strictly
+                        // straddles that same tile cut, DB unclipping can expand a 2px sliver slightly
+                        // into blank margin, so 50% area overlap suffices; otherwise keep 70%.
                         {
                             const bool i_small = quad_area(cands[i].box) <= quad_area(cands[j].box);
                             TileBox& sm = i_small ? cands[i] : cands[j];
                             const TileBox& lg = i_small ? cands[j] : cands[i];
                             if (!sm.cut_x.empty() || !sm.cut_y.empty()) {
                                 const float sa = quad_area(sm.box);
-                                if (sa > 1e-5f && convex_overlap_area(sm.box, lg.box) >= 0.7f * sa) {
-                                    sm.alive = false;
-                                    changed = true;
-                                    if (i_small) break;
-                                    continue;
+                                if (sa > 1e-5f) {
+                                    bool lg_straddles_cut = false;
+                                    for (float e : sm.cut_x) {
+                                        if (lg.ab.x0 < e - 2.f && lg.ab.x1 > e + 2.f) { lg_straddles_cut = true; break; }
+                                    }
+                                    for (float e : sm.cut_y) {
+                                        if (lg.ab.y0 < e - 2.f && lg.ab.y1 > e + 2.f) { lg_straddles_cut = true; break; }
+                                    }
+                                    const float thresh = lg_straddles_cut ? 0.5f : 0.7f;
+                                    if (convex_overlap_area(sm.box, lg.box) >= thresh * sa) {
+                                        sm.alive = false;
+                                        changed = true;
+                                        if (i_small) break;
+                                        continue;
+                                    }
                                 }
                             }
                         }
