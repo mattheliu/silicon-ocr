@@ -1,0 +1,13 @@
+# The sdist carries everything needed to build the native library from source
+# (./third_party/build_deps.sh, then ./native/build_dylib.sh), but no prebuilt binary.
+include LICENSE THIRD_PARTY_NOTICES.md README.md
+recursive-include native *.mm *.h *.sh *.txt
+include third_party/build_deps.sh
+recursive-include scripts *.py *.sh
+recursive-include tests *.py
+recursive-include examples *.py
+recursive-include bench *.py *.json
+prune third_party/mnn
+prune third_party/jpeg-turbo
+exclude src/silicon_ocr/libfastocr_ane.dylib
+global-exclude *.dylib *.a *.pyc __pycache__ .DS_Store

@@ -1,0 +1,130 @@
+name: macOS arm64 Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # GitHub retired its macos-14 runner image on 2026-11-02, so macOS 14 can no longer be tested
+        # on hosted runners; the binaries are still built for minos 14.0 (checked below).
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+
+      # 3.9 and 3.13 are installed alongside the default 3.11 so the built wheel can be tested on
+      # the oldest and newest supported Pythons without rebuilding MNN per version.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: |
+            3.9
+            3.13
+            3.11
+
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip build pytest Pillow numpy
+
+      - name: Build static dependencies (MNN 3.6.2 + libjpeg-turbo 3.1.0, minos 14.0)
+        run: |
+          ./third_party/build_deps.sh
+
+      - name: Verify static library minos <= 14.0
+        run: |
+          for a in "$PWD"/third_party/*/lib*.a; do
+            members=$(otool -l "$a" | grep -c '^.*(.*\.o):$')
+            all=$(otool -l "$a" | awk '/minos/{print $2}')
+            vals=$(echo "$all" | sort -u)
+            echo "$(basename "$a") -> $members objects, minos: $vals"
+            test -n "$vals"
+            test "$(echo "$all" | grep -c .)" -eq "$members"
+            python3 - $vals <<'PY'
+          import sys
+          ver = lambda s: tuple([int(x) for x in s.split(".")] + [0, 0, 0])[:3]
+          bad = [v for v in sys.argv[1:] if ver(v) > ver("14.0")]
+          assert not bad, f"objects built for macOS {bad} > 14.0"
+          PY
+          done
+
+      - name: Build libfastocr_ane.dylib
+        run: |
+          ./native/build_dylib.sh
+
+      - name: Build wheel
+        run: |
+          python -m build --wheel
+
+      - name: Verify wheel metadata, minos, symbols, and notices
+        run: |
+          python - <<'PY'
+          import glob, subprocess, tempfile, zipfile
+          whls = glob.glob("dist/*.whl")
+          assert len(whls) == 1, whls
+          whl = whls[0]
+          assert "macosx_14_0_arm64" in whl, whl
+          with tempfile.TemporaryDirectory() as td:
+              with zipfile.ZipFile(whl) as zf:
+                  zf.extractall(td)
+              wheel_meta = open(glob.glob(f"{td}/*.dist-info/WHEEL")[0]).read()
+              assert "Root-Is-Purelib: false" in wheel_meta, wheel_meta
+              assert "Tag: py3-none-macosx_14_0_arm64" in wheel_meta, wheel_meta
+              dylib = glob.glob(f"{td}/**/libfastocr_ane.dylib", recursive=True)[0]
+              out = subprocess.check_output(["nm", "-gU", dylib], text=True)
+              bad = [l for l in out.splitlines() if " _fastocr_" not in l]
+              assert not bad, f"Unexpected exported symbols: {bad[:5]}"
+              lic = glob.glob(f"{td}/*.dist-info/**/LICENSE*", recursive=True)
+              assert any(open(f).read().count("\n") >= 200 for f in lic), f"Full Apache-2.0 LICENSE missing: {lic}"
+              notices = glob.glob(f"{td}/**/THIRD_PARTY_NOTICES.md", recursive=True)
+              assert notices, "Missing THIRD_PARTY_NOTICES.md in wheel"
+              ntxt = open(notices[0]).read()
+              for req in ("MNN", "libjpeg-turbo", "Independent JPEG Group", "Christian Rau",
+                          "FlatBuffers", "Android Open Source Project", "TensorFlow"):
+                  assert req in ntxt, f"Missing {req} in notices"
+          print("Wheel verification PASS:", whl)
+          PY
+
+      - name: Install wheel
+        run: |
+          python -m pip install --force-reinstall dist/*.whl
+
+      # The pytest steps below require models whenever MODEL_BUNDLE_URL is set, so download on the
+      # same condition. Without MODEL_BUNDLE_SHA256 the CLI checks the archive against the sha256
+      # pinned in BUNDLE_REGISTRY for this package version.
+      - name: Download verified model bundle (when MODEL_BUNDLE_URL is configured)
+        if: ${{ vars.MODEL_BUNDLE_URL != '' }}
+        env:
+          MODEL_BUNDLE_URL: ${{ vars.MODEL_BUNDLE_URL }}
+          MODEL_BUNDLE_SHA256: ${{ vars.MODEL_BUNDLE_SHA256 }}
+        run: |
+          if [ -n "$MODEL_BUNDLE_SHA256" ]; then
+            silicon-ocr download --url "$MODEL_BUNDLE_URL" --sha256 "$MODEL_BUNDLE_SHA256"
+          else
+            silicon-ocr download --url "$MODEL_BUNDLE_URL"
+          fi
+          silicon-ocr models
+
+      - name: Run pytest (runs full OCR integration suite when model bundle is present)
+        env:
+          SILICON_OCR_REQUIRE_MODELS: ${{ vars.MODEL_BUNDLE_URL != '' && '1' || '0' }}
+        run: |
+          pytest -v tests/
+
+      - name: Run pytest on Python 3.9 and 3.13 against the same wheel
+        env:
+          SILICON_OCR_REQUIRE_MODELS: ${{ vars.MODEL_BUNDLE_URL != '' && '1' || '0' }}
+        run: |
+          for v in 3.9 3.13; do
+            "python$v" -m venv "/tmp/venv-$v"
+            "/tmp/venv-$v/bin/python" -m pip install --upgrade pip
+            "/tmp/venv-$v/bin/python" -m pip install pytest Pillow dist/*.whl
+            "/tmp/venv-$v/bin/python" -m pytest -q tests/
+          done

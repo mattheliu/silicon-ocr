@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "silicon-ocr"
+version = "0.1.0"
+description = "Independent Apple Silicon (ANE + GPU + CPU) PP-OCRv6 engine with RapidOCR/PaddleOCR-compatible call styles; not affiliated with RapidAI or PaddlePaddle"
+authors = [{name = "mattheliu"}]
+readme = "README.md"
+# The wheel bundles a dylib that statically links MNN (Apache-2.0, with MIT half.hpp and BSD-3-Clause
+# Skia code) and libjpeg-turbo (IJG, BSD-3-Clause, Zlib); see THIRD_PARTY_NOTICES.md.
+license = "Apache-2.0 AND MIT AND BSD-3-Clause AND IJG AND Zlib"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.9"
+keywords = ["ocr", "paddleocr", "rapidocr", "coreml", "apple-silicon", "neural-engine", "ane"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.21",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "Pillow>=9"]
+coreml-session = ["coremltools>=8"]
+
+[project.urls]
+Homepage = "https://github.com/mattheliu/silicon-ocr"
+Repository = "https://github.com/mattheliu/silicon-ocr"
+Issues = "https://github.com/mattheliu/silicon-ocr/issues"
+
+[project.scripts]
+silicon-ocr = "silicon_ocr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+silicon_ocr = ["libfastocr_ane.dylib"]
